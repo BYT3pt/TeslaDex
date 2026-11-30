@@ -53,4 +53,32 @@
     <string name="error_shizuku_not_running">Serviço Shizuku inativo. Inicie o Shizuku ou use um adaptador HDMI / ecrã manual.</string>
     <string name="error_shizuku_command_failed">Falha ao executar comando Shizuku para criar ecrã virtual.</string>
     <string name="error_virtual_display_timeout">O Samsung DeX não criou o ecrã secundário a tempo. Verifique as permissões do Shizuku.</string>
+    <string name="section_turn_config">Servidor TURN (Hotspot CGNAT)</string>
+    <string name="label_metered_api_url">URL API Metered.ca (Credenciais Dinâmicas)</string>
+    <string name="placeholder_metered_api_url">https://app.metered.live/api/v1/turn/credentials?apiKey=...</string>
+    <string name="hint_turn_sync">Os servidores TURN configurados aqui são sincronizados automaticamente com o browser do Tesla no handshake PeerJS.</string>
+    <string name="toggle_manual_turn">Configurar TURN manual (URL / Utilizador / Password)</string>
+    <string name="label_manual_turn_url">URL TURN (ex: turn:host:443?transport=tcp)</string>
+    <string name="label_manual_turn_user">Utilizador TURN</string>
+    <string name="label_manual_turn_pass">Password / Credential TURN</string>
+    <string name="action_test_turn">Testar TURN</string>
+    <string name="action_testing_turn">A testar TURN…</string>
+    <string name="diag_candidates_title">CANDIDATOS ICE GERADOS</string>
+    <string name="diag_turn_none">STUN apenas</string>
+    <string name="diag_turn_active">TURN: %1$d</string>
+    <string name="action_open_touchpad">Touchpad DeX</string>
+    <string name="action_stop_short">Parar</string>
+    <string name="touchpad_title">Touchpad DeX</string>
+    <string name="touchpad_hint_gestures">1 dedo: mover / tocar p/ clicar · Pressão longa: menu · 2 dedos: voltar / scroll</string>
+    <string name="touchpad_left_click">Clique Esquerdo</string>
+    <string name="touchpad_right_back">Voltar / Clique Dir.</string>
+    <string name="touchpad_keyboard_placeholder">Escreva texto para enviar para o DeX…</string>
+    <string name="touchpad_send_text">Enviar</string>
+    <string name="touchpad_enable_cursor">Ativar Cursor</string>
+    <string name="touchpad_shizuku_required">Shizuku inativo: autorize o Shizuku para injetar cliques e texto no DeX.</string>
+    <string name="cd_touchpad_close">Fechar Touchpad DeX</string>
+    <string name="cd_touchpad_keyboard">Abrir teclado para o DeX</string>
+    <string name="cd_touchpad_back">Enviar Voltar ao DeX</string>
+    <string name="cd_touchpad_backspace">Apagar carácter no DeX</string>
+    <string name="cd_touchpad_enter">Enviar Enter no DeX</string>
 </resources>

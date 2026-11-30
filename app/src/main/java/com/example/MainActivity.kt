@@ -17,9 +17,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.ContextCompat
@@ -27,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.service.ScreenCaptureService
 import com.example.ui.DexStreamScreen
 import com.example.ui.DexStreamViewModel
+import com.example.ui.DexTouchpadScreen
 import com.example.ui.theme.DexLinkTheme
 
 class MainActivity : ComponentActivity() {
@@ -51,6 +54,13 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 var pendingDisplayId by remember { mutableStateOf<Int?>(null) }
                 var pendingCreatedVirtualDisplay by remember { mutableStateOf(false) }
+                var showTouchpad by rememberSaveable { mutableStateOf(false) }
+
+                LaunchedEffect(uiState.telemetry.isActive) {
+                    if (!uiState.telemetry.isActive) {
+                        showTouchpad = false
+                    }
+                }
 
                 val projectionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult()
@@ -67,8 +77,7 @@ class MainActivity : ComponentActivity() {
                             context = this,
                             resultCode = result.resultCode,
                             resultData = data,
-                            roomPin = uiState.settings.roomPin,
-                            resolution = uiState.settings.resolution,
+                            settings = uiState.settings,
                             displayId = targetDisplayId
                         )
                         ContextCompat.startForegroundService(this, serviceIntent)
@@ -127,31 +136,55 @@ class MainActivity : ComponentActivity() {
                     triggerOneClickStart()
                 }
 
-                DexStreamScreen(
-                    uiState = uiState,
-                    onRoomPinChange = viewModel::updateRoomPin,
-                    onResolutionSelect = viewModel::selectResolution,
-                    onDisplaySelect = viewModel::selectDisplay,
-                    onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
-                    onRefreshDisplays = viewModel::refreshDisplays,
-                    onShizukuBadgeClick = { viewModel.handleShizukuBadgeClick(this) },
-                    onStartStreaming = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(
-                                this,
-                                Manifest.permission.POST_NOTIFICATIONS
-                            ) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else {
-                            triggerOneClickStart()
+                if (showTouchpad && uiState.telemetry.isActive) {
+                    val activeDisplayId = uiState.telemetry.activeDisplayId
+                        ?: uiState.effectiveSelectedDisplayId
+                        ?: Display.DEFAULT_DISPLAY
+                    val matchedDisplay = uiState.displays.firstOrNull { it.displayId == activeDisplayId }
+                    val targetWidth = matchedDisplay?.width ?: uiState.telemetry.activeResolution.width
+                    val targetHeight = matchedDisplay?.height ?: uiState.telemetry.activeResolution.height
+
+                    DexTouchpadScreen(
+                        displayId = activeDisplayId,
+                        displayWidth = targetWidth,
+                        displayHeight = targetHeight,
+                        shizukuStatus = uiState.shizukuStatus,
+                        onClose = { showTouchpad = false }
+                    )
+                } else {
+                    DexStreamScreen(
+                        uiState = uiState,
+                        onRoomPinChange = viewModel::updateRoomPin,
+                        onResolutionSelect = viewModel::selectResolution,
+                        onDisplaySelect = viewModel::selectDisplay,
+                        onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
+                        onRefreshDisplays = viewModel::refreshDisplays,
+                        onShizukuBadgeClick = { viewModel.handleShizukuBadgeClick(this) },
+                        onMeteredApiUrlChange = viewModel::updateMeteredApiUrl,
+                        onManualTurnUrlChange = viewModel::updateManualTurnUrl,
+                        onManualTurnUsernameChange = viewModel::updateManualTurnUsername,
+                        onManualTurnPasswordChange = viewModel::updateManualTurnPassword,
+                        onTestTurnClick = viewModel::testTurnCredentials,
+                        onOpenTouchpad = { showTouchpad = true },
+                        onStartStreaming = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    this,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                triggerOneClickStart()
+                            }
+                        },
+                        onStopStreaming = {
+                            showTouchpad = false
+                            startService(ScreenCaptureService.createStopIntent(this))
+                            viewModel.cleanupVirtualDisplayIfNeeded()
                         }
-                    },
-                    onStopStreaming = {
-                        startService(ScreenCaptureService.createStopIntent(this))
-                        viewModel.cleanupVirtualDisplayIfNeeded()
-                    }
-                )
+                    )
+                }
             }
         }
     }

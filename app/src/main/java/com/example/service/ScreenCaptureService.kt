@@ -16,8 +16,11 @@ import com.example.MainActivity
 import com.example.R
 import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
+import com.example.model.StreamSettings
 import com.example.model.StreamTelemetry
 import com.example.shizuku.ShizukuDisplayManager
+import com.example.shizuku.ShizukuTouchpadInjector
+import com.example.touchpad.DexCursorOverlayManager
 import com.example.webrtc.DexWebRtcPublisher
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Foreground Service (mediaProjection) managing the hardware-accelerated WebRTC P2P
+ * Foreground Service (mediaProjection) managing the hardware-accelerated WebRTC P2P + Dynamic TURN
  * publisher (DexWebRtcPublisher) and PeerJS signaling session for Samsung DeX -> Tesla Model 3.
  */
 class ScreenCaptureService : Service() {
@@ -40,6 +43,10 @@ class ScreenCaptureService : Service() {
         const val EXTRA_ROOM_PIN = "extra_room_pin"
         const val EXTRA_RESOLUTION = "extra_resolution"
         const val EXTRA_DISPLAY_ID = "extra_display_id"
+        const val EXTRA_METERED_API_URL = "extra_metered_api_url"
+        const val EXTRA_MANUAL_TURN_URL = "extra_manual_turn_url"
+        const val EXTRA_MANUAL_TURN_USER = "extra_manual_turn_user"
+        const val EXTRA_MANUAL_TURN_PASS = "extra_manual_turn_pass"
 
         private const val NOTIFICATION_CHANNEL_ID = "dexlink_webrtc_channel"
         private const val NOTIFICATION_ID = 4201
@@ -51,16 +58,19 @@ class ScreenCaptureService : Service() {
             context: Context,
             resultCode: Int,
             resultData: Intent,
-            roomPin: String,
-            resolution: ResolutionPreset,
+            settings: StreamSettings,
             displayId: Int
         ): Intent = Intent(context, ScreenCaptureService::class.java).apply {
             action = ACTION_START
             putExtra(EXTRA_RESULT_CODE, resultCode)
             putExtra(EXTRA_RESULT_DATA, resultData)
-            putExtra(EXTRA_ROOM_PIN, roomPin.trim())
-            putExtra(EXTRA_RESOLUTION, resolution.name)
+            putExtra(EXTRA_ROOM_PIN, settings.roomPin.trim())
+            putExtra(EXTRA_RESOLUTION, settings.resolution.name)
             putExtra(EXTRA_DISPLAY_ID, displayId)
+            putExtra(EXTRA_METERED_API_URL, settings.meteredApiUrl.trim())
+            putExtra(EXTRA_MANUAL_TURN_URL, settings.manualTurnUrl.trim())
+            putExtra(EXTRA_MANUAL_TURN_USER, settings.manualTurnUsername.trim())
+            putExtra(EXTRA_MANUAL_TURN_PASS, settings.manualTurnPassword.trim())
         }
 
         fun createStopIntent(context: Context): Intent =
@@ -95,6 +105,15 @@ class ScreenCaptureService : Service() {
         val roomPin = intent.getStringExtra(EXTRA_ROOM_PIN).orEmpty().trim().ifBlank { "1234" }
         val resolution = ResolutionPreset.fromName(intent.getStringExtra(EXTRA_RESOLUTION))
         val displayId = intent.getIntExtra(EXTRA_DISPLAY_ID, Display.DEFAULT_DISPLAY)
+        val streamSettings = StreamSettings(
+            roomPin = roomPin,
+            resolution = resolution,
+            selectedDisplayId = displayId,
+            meteredApiUrl = intent.getStringExtra(EXTRA_METERED_API_URL).orEmpty().trim(),
+            manualTurnUrl = intent.getStringExtra(EXTRA_MANUAL_TURN_URL).orEmpty().trim(),
+            manualTurnUsername = intent.getStringExtra(EXTRA_MANUAL_TURN_USER).orEmpty().trim(),
+            manualTurnPassword = intent.getStringExtra(EXTRA_MANUAL_TURN_PASS).orEmpty().trim()
+        )
 
         if (resultData == null) {
             _telemetry.value = StreamTelemetry(
@@ -112,7 +131,7 @@ class ScreenCaptureService : Service() {
         activePeerId = "dexlink-sender-$roomPin"
 
         createNotificationChannel()
-        val initialNotification = buildNotification("A registar PeerJS ($activePeerId)…")
+        val initialNotification = buildNotification("A carregar servidores TURN e PeerJS ($activePeerId)…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -134,7 +153,7 @@ class ScreenCaptureService : Service() {
             val newPublisher = DexWebRtcPublisher(
                 context = applicationContext,
                 peerId = activePeerId,
-                resolution = resolution,
+                settings = streamSettings,
                 displayId = displayId,
                 projectionResultCode = resultCode,
                 projectionResultData = resultData,
@@ -158,6 +177,12 @@ class ScreenCaptureService : Service() {
                 },
                 onIceStateChanged = { ice ->
                     _telemetry.update { it.copy(iceState = ice) }
+                },
+                onIceCandidatesChanged = { counts ->
+                    _telemetry.update { it.copy(iceCandidates = counts) }
+                },
+                onTurnCountResolved = { turnCount ->
+                    _telemetry.update { it.copy(turnServerCount = turnCount) }
                 },
                 onStatsUpdated = { stats ->
                     _telemetry.update { current ->
@@ -194,6 +219,9 @@ class ScreenCaptureService : Service() {
     private fun stopStreamingAndSelf() {
         publisher?.stop()
         publisher = null
+
+        DexCursorOverlayManager.hide()
+        ShizukuTouchpadInjector.closeSession()
 
         // Automatically remove simulated overlay display via Shizuku to shut down DeX cleanly
         ShizukuDisplayManager.disableVirtualDisplayAsync()
@@ -268,6 +296,8 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         publisher?.stop()
         publisher = null
+        DexCursorOverlayManager.hide()
+        ShizukuTouchpadInjector.closeSession()
         ShizukuDisplayManager.disableVirtualDisplayAsync()
         super.onDestroy()
     }

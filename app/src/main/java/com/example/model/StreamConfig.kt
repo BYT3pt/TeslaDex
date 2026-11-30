@@ -40,6 +40,24 @@ data class DisplayOption(
     val isDexCandidate: Boolean
 )
 
+data class IceServerEntry(
+    val urls: List<String>,
+    val username: String = "",
+    val credential: String = ""
+) {
+    val isTurn: Boolean
+        get() = urls.any { it.startsWith("turn:", ignoreCase = true) || it.startsWith("turns:", ignoreCase = true) }
+}
+
+data class IceCandidateCounts(
+    val host: Int = 0,
+    val srflx: Int = 0,
+    val relay: Int = 0
+) {
+    val total: Int
+        get() = host + srflx + relay
+}
+
 enum class PeerSignalingState {
     IDLE,
     REGISTERING,
@@ -57,6 +75,8 @@ data class StreamTelemetry(
     val iceState: String = "idle",
     val iceRouteLabel: String = "--",
     val activeCodec: String = "--",
+    val iceCandidates: IceCandidateCounts = IceCandidateCounts(),
+    val turnServerCount: Int = 0,
     val activeDisplayId: Int? = null,
     val activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K,
     val errorMessage: String? = null
@@ -72,8 +92,15 @@ data class StreamSettings(
     val roomPin: String = "1234",
     val resolution: ResolutionPreset = ResolutionPreset.QHD_2K,
     val selectedDisplayId: Int = -1,
-    val allowPrimaryForTest: Boolean = false
+    val allowPrimaryForTest: Boolean = false,
+    val meteredApiUrl: String = "",
+    val manualTurnUrl: String = "",
+    val manualTurnUsername: String = "",
+    val manualTurnPassword: String = ""
 ) {
     val senderPeerId: String
         get() = "dexlink-sender-${roomPin.ifBlank { "1234" }}"
+
+    val hasTurnConfigured: Boolean
+        get() = meteredApiUrl.isNotBlank() || manualTurnUrl.isNotBlank()
 }

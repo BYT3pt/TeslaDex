@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -93,6 +94,12 @@ fun DexStreamScreen(
     onAllowPrimaryToggle: (Boolean) -> Unit,
     onRefreshDisplays: () -> Unit,
     onShizukuBadgeClick: () -> Unit,
+    onMeteredApiUrlChange: (String) -> Unit,
+    onManualTurnUrlChange: (String) -> Unit,
+    onManualTurnUsernameChange: (String) -> Unit,
+    onManualTurnPasswordChange: (String) -> Unit,
+    onTestTurnClick: () -> Unit,
+    onOpenTouchpad: () -> Unit,
     onStartStreaming: () -> Unit,
     onStopStreaming: () -> Unit
 ) {
@@ -110,6 +117,7 @@ fun DexStreamScreen(
                 selectedDisplayId = uiState.effectiveSelectedDisplayId,
                 shizukuActive = uiState.shizukuStatus == ShizukuStatus.ACTIVE,
                 resolution = uiState.settings.resolution,
+                onOpenTouchpadClick = onOpenTouchpad,
                 onStartClick = onStartStreaming,
                 onStopClick = onStopStreaming
             )
@@ -140,6 +148,14 @@ fun DexStreamScreen(
                     LiveTelemetryStrip(telemetry = uiState.telemetry)
                 }
 
+                item(key = "ice_candidates_diag") {
+                    IceCandidatesDiagnosticStrip(
+                        counts = uiState.telemetry.iceCandidates,
+                        turnServerCount = uiState.telemetry.turnServerCount,
+                        hasTurnConfigured = uiState.settings.hasTurnConfigured
+                    )
+                }
+
                 if (!uiState.validationError.isNullOrBlank()) {
                     item(key = "error_banner") {
                         ErrorAlertBanner(message = uiState.validationError)
@@ -154,6 +170,21 @@ fun DexStreamScreen(
                         signalingState = uiState.telemetry.state,
                         enabled = controlsEnabled,
                         onRoomPinChange = onRoomPinChange
+                    )
+                }
+
+                item(key = "turn_server_config") {
+                    TurnServerConfigCard(
+                        settings = uiState.settings,
+                        isTestingTurn = uiState.turnTest.isTesting,
+                        turnTestFeedback = uiState.turnTest.feedback,
+                        turnTestIsError = uiState.turnTest.isError,
+                        enabled = controlsEnabled,
+                        onMeteredApiUrlChange = onMeteredApiUrlChange,
+                        onManualTurnUrlChange = onManualTurnUrlChange,
+                        onManualTurnUsernameChange = onManualTurnUsernameChange,
+                        onManualTurnPasswordChange = onManualTurnPasswordChange,
+                        onTestTurnClick = onTestTurnClick
                     )
                 }
 
@@ -421,9 +452,9 @@ private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
         TelemetryMetricTile(
             label = stringResource(R.string.metric_link),
             value = routeDisplay,
-            accent = when (telemetry.iceRouteLabel) {
-                "Wi-Fi P2P" -> MaterialTheme.colorScheme.secondary
-                "TURN 443" -> MaterialTheme.colorScheme.primary
+            accent = when {
+                telemetry.iceRouteLabel == "Wi-Fi P2P" -> MaterialTheme.colorScheme.secondary
+                telemetry.iceRouteLabel.startsWith("TURN") -> MaterialTheme.colorScheme.primary
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
             modifier = Modifier.weight(1.25f)
@@ -934,6 +965,7 @@ private fun StreamActionBottomBar(
     selectedDisplayId: Int?,
     shizukuActive: Boolean,
     resolution: ResolutionPreset,
+    onOpenTouchpadClick: () -> Unit,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit
 ) {
@@ -955,58 +987,110 @@ private fun StreamActionBottomBar(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center
         ) {
-            Button(
-                onClick = { if (isStreaming) onStopClick() else onStartClick() },
-                enabled = isStreaming || canStart,
-                shape = MaterialTheme.shapes.medium,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isStreaming) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    contentColor = if (isStreaming) {
-                        MaterialTheme.colorScheme.onError
-                    } else {
-                        MaterialTheme.colorScheme.onPrimary
+            if (isStreaming) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 640.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onOpenTouchpadClick,
+                        shape = MaterialTheme.shapes.medium,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1.45f)
+                            .height(56.dp)
+                            .testTag("open_touchpad_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.TouchApp,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.action_open_touchpad),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 640.dp)
-                    .height(56.dp)
-                    .testTag("stream_toggle_button")
-            ) {
-                if (isPreparing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isStreaming) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(R.string.cd_stream_action),
-                        modifier = Modifier.size(22.dp)
+
+                    Button(
+                        onClick = onStopClick,
+                        shape = MaterialTheme.shapes.medium,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier
+                            .weight(0.95f)
+                            .height(56.dp)
+                            .testTag("stream_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = stringResource(R.string.cd_stream_action),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_stop_short),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onStartClick,
+                    enabled = canStart,
+                    shape = MaterialTheme.shapes.medium,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 640.dp)
+                        .height(56.dp)
+                        .testTag("stream_toggle_button")
+                ) {
+                    if (isPreparing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_stream_action),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = when {
+                            isPreparing -> stringResource(R.string.action_preparing_dex)
+                            selectedDisplayId != null -> {
+                                stringResource(R.string.action_start_stream) + " · ID $selectedDisplayId · ${resolution.shortLabel}"
+                            }
+                            shizukuActive -> {
+                                stringResource(R.string.action_start_stream) + " · Auto ${resolution.shortLabel}"
+                            }
+                            else -> stringResource(R.string.action_start_stream)
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = when {
-                        isStreaming -> stringResource(R.string.action_stop_stream)
-                        isPreparing -> stringResource(R.string.action_preparing_dex)
-                        selectedDisplayId != null -> {
-                            stringResource(R.string.action_start_stream) + " · ID $selectedDisplayId · ${resolution.shortLabel}"
-                        }
-                        shizukuActive -> {
-                            stringResource(R.string.action_start_stream) + " · Auto ${resolution.shortLabel}"
-                        }
-                        else -> stringResource(R.string.action_start_stream)
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }

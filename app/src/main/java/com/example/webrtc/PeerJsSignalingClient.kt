@@ -21,15 +21,21 @@ import org.webrtc.IceCandidate
 
 /**
  * Native PeerJS 1.5.x WebSocket signaling client connecting directly to 0.peerjs.com:443 (WSS).
- * Supports BOTH PeerJS DataConnection ("data") and MediaConnection ("media") signaling so:
- * 1) Tesla opens a PeerJS DataConnection and sends `{ type: 'viewer-ready', viewerId }`
- * 2) Android immediately initiates the WebRTC Media Offer carrying the 2K 60fps Samsung DeX VideoTrack
- * 3) Trickle ICE candidates are routed independently by connectionId and payload type ("data" / "media").
+ * Supports:
+ * 1) Standard PeerJS DataConnection ("data") signaling so `peer.connect(...)` opens cleanly
+ * 2) Direct DeXLink JSON signaling ("dexlink-signal") over PeerJS WSS TCP 443 so `viewer-ready`,
+ *    dynamic TURN `sender-config`, SDP offer/answer, and Trickle ICE candidates work reliably even
+ *    under strict cellular Hotspot CGNAT before TURN credentials reach the Tesla browser.
  */
 class PeerJsSignalingClient(
     private val peerId: String,
     private val listener: Listener
 ) {
+
+    companion object {
+        const val DEXLINK_SIGNAL_TYPE = "dexlink-signal"
+        const val DEXLINK_SIGNAL_CONN_ID = "dexlink-sig"
+    }
 
     interface Listener {
         fun onRegistered(peerId: String)
@@ -44,6 +50,7 @@ class PeerJsSignalingClient(
             sdpMid: String,
             sdpMLineIndex: Int
         )
+        fun onDexLinkSignal(viewerPeerId: String, signal: JSONObject)
         fun onRemotePeerLeft(viewerPeerId: String)
         fun onSignalingDisconnected(reason: String?)
     }
@@ -107,64 +114,6 @@ class PeerJsSignalingClient(
         sendJson(msg)
     }
 
-    fun sendMediaOffer(
-        dstViewerId: String,
-        connectionId: String,
-        sdp: String,
-        width: Int,
-        height: Int,
-        fps: Int
-    ) {
-        val msg = JSONObject()
-            .put("type", "OFFER")
-            .put("dst", dstViewerId)
-            .put(
-                "payload",
-                JSONObject()
-                    .put("type", "media")
-                    .put("connectionId", connectionId)
-                    .put("browser", "Android-WebRTC")
-                    .put(
-                        "metadata",
-                        JSONObject()
-                            .put("width", width)
-                            .put("height", height)
-                            .put("fps", fps)
-                    )
-                    .put(
-                        "sdp",
-                        JSONObject()
-                            .put("type", "offer")
-                            .put("sdp", sdp)
-                    )
-            )
-        sendJson(msg)
-    }
-
-    fun sendMediaAnswer(
-        dstViewerId: String,
-        connectionId: String,
-        sdp: String
-    ) {
-        val msg = JSONObject()
-            .put("type", "ANSWER")
-            .put("dst", dstViewerId)
-            .put(
-                "payload",
-                JSONObject()
-                    .put("type", "media")
-                    .put("connectionId", connectionId)
-                    .put("browser", "Android-WebRTC")
-                    .put(
-                        "sdp",
-                        JSONObject()
-                            .put("type", "answer")
-                            .put("sdp", sdp)
-                    )
-            )
-        sendJson(msg)
-    }
-
     fun sendIceCandidate(
         dstViewerId: String,
         connectionId: String,
@@ -186,6 +135,27 @@ class PeerJsSignalingClient(
                             .put("sdpMid", candidate.sdpMid ?: "0")
                             .put("sdpMLineIndex", candidate.sdpMLineIndex)
                     )
+            )
+        sendJson(msg)
+    }
+
+    /**
+     * Sends a DeXLink JSON control/WebRTC signal (sender-config, sdp-offer, ice-candidate)
+     * through the PeerJS WSS server (TCP 443).
+     */
+    fun sendDexLinkSignal(
+        dstViewerId: String,
+        signal: JSONObject
+    ) {
+        val msg = JSONObject()
+            .put("type", "CANDIDATE")
+            .put("dst", dstViewerId)
+            .put(
+                "payload",
+                JSONObject()
+                    .put("type", DEXLINK_SIGNAL_TYPE)
+                    .put("connectionId", DEXLINK_SIGNAL_CONN_ID)
+                    .put("signal", signal)
             )
         sendJson(msg)
     }
@@ -285,6 +255,13 @@ class PeerJsSignalingClient(
                 "CANDIDATE" -> {
                     if (src.isBlank() || payload == null) return
                     val payloadType = payload.optString("type", "")
+                    if (payloadType == DEXLINK_SIGNAL_TYPE) {
+                        val signal = payload.optJSONObject("signal")
+                        if (signal != null) {
+                            listener.onDexLinkSignal(src, signal)
+                        }
+                        return
+                    }
                     val connectionId = payload.optString("connectionId")
                     val candObj = payload.optJSONObject("candidate") ?: return
                     val candStr = candObj.optString("candidate")

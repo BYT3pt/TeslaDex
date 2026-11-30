@@ -24,6 +24,10 @@ class StreamSettingsRepository(private val context: Context) {
         val RESOLUTION = stringPreferencesKey("resolution")
         val SELECTED_DISPLAY_ID = intPreferencesKey("selected_display_id")
         val ALLOW_PRIMARY_TEST = booleanPreferencesKey("allow_primary_test")
+        val METERED_API_URL = stringPreferencesKey("metered_api_url")
+        val MANUAL_TURN_URL = stringPreferencesKey("manual_turn_url")
+        val MANUAL_TURN_USERNAME = stringPreferencesKey("manual_turn_username")
+        val MANUAL_TURN_PASSWORD = stringPreferencesKey("manual_turn_password")
     }
 
     val settingsFlow: Flow<StreamSettings> = context.dexLinkDataStore.data.map { prefs ->
@@ -31,7 +35,11 @@ class StreamSettingsRepository(private val context: Context) {
             roomPin = prefs[Keys.ROOM_PIN] ?: "1234",
             resolution = ResolutionPreset.fromName(prefs[Keys.RESOLUTION]),
             selectedDisplayId = prefs[Keys.SELECTED_DISPLAY_ID] ?: -1,
-            allowPrimaryForTest = prefs[Keys.ALLOW_PRIMARY_TEST] ?: false
+            allowPrimaryForTest = prefs[Keys.ALLOW_PRIMARY_TEST] ?: false,
+            meteredApiUrl = prefs[Keys.METERED_API_URL] ?: "",
+            manualTurnUrl = prefs[Keys.MANUAL_TURN_URL] ?: "",
+            manualTurnUsername = prefs[Keys.MANUAL_TURN_USERNAME] ?: "",
+            manualTurnPassword = prefs[Keys.MANUAL_TURN_PASSWORD] ?: ""
         )
     }
 
@@ -50,5 +58,21 @@ class StreamSettingsRepository(private val context: Context) {
 
     suspend fun saveAllowPrimaryForTest(allowed: Boolean) {
         context.dexLinkDataStore.edit { it[Keys.ALLOW_PRIMARY_TEST] = allowed }
+    }
+
+    suspend fun saveMeteredApiUrl(url: String) {
+        context.dexLinkDataStore.edit { it[Keys.METERED_API_URL] = url.trim() }
+    }
+
+    suspend fun saveManualTurnUrl(url: String) {
+        context.dexLinkDataStore.edit { it[Keys.MANUAL_TURN_URL] = url.trim() }
+    }
+
+    suspend fun saveManualTurnUsername(username: String) {
+        context.dexLinkDataStore.edit { it[Keys.MANUAL_TURN_USERNAME] = username.trim() }
+    }
+
+    suspend fun saveManualTurnPassword(password: String) {
+        context.dexLinkDataStore.edit { it[Keys.MANUAL_TURN_PASSWORD] = password.trim() }
     }
 }

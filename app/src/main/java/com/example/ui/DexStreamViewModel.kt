@@ -15,12 +15,19 @@ import com.example.model.StreamTelemetry
 import com.example.service.ScreenCaptureService
 import com.example.shizuku.ShizukuDisplayManager
 import com.example.shizuku.ShizukuStatus
+import com.example.webrtc.TurnIceConfigResolver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class TurnTestState(
+    val isTesting: Boolean = false,
+    val feedback: String? = null,
+    val isError: Boolean = false
+)
 
 data class DexStreamUiState(
     val settings: StreamSettings = StreamSettings(),
@@ -30,6 +37,7 @@ data class DexStreamUiState(
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val isPreparingVirtualDisplay: Boolean = false,
+    val turnTest: TurnTestState = TurnTestState(),
     val validationError: String? = null
 ) {
     val isPinValid: Boolean
@@ -55,6 +63,7 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
     private val displayMonitor = DisplayMonitor(application)
     private val transientError = MutableStateFlow<String?>(null)
     private val preparingVirtualDisplay = MutableStateFlow(false)
+    private val turnTestState = MutableStateFlow(TurnTestState())
 
     init {
         displayMonitor.start()
@@ -72,11 +81,12 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         combine(
             ShizukuDisplayManager.status,
             preparingVirtualDisplay,
-            transientError
-        ) { shizukuStatus, isPreparing, error ->
-            Triple(shizukuStatus, isPreparing, error)
+            transientError,
+            turnTestState
+        ) { shizukuStatus, isPreparing, error, turnTest ->
+            AuxUiData(shizukuStatus, isPreparing, error, turnTest)
         }
-    ) { (settings, displays, telemetry), (shizukuStatus, isPreparing, error) ->
+    ) { (settings, displays, telemetry), aux ->
         val secondaryDisplays = displays.filter { it.isDexCandidate }
         val hasSecondary = secondaryDisplays.isNotEmpty()
 
@@ -94,14 +104,22 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
             effectiveSelectedDisplayId = resolvedDisplayId,
             hasSecondaryDexDisplay = hasSecondary,
             telemetry = telemetry,
-            shizukuStatus = shizukuStatus,
-            isPreparingVirtualDisplay = isPreparing,
-            validationError = error ?: telemetry.errorMessage
+            shizukuStatus = aux.shizukuStatus,
+            isPreparingVirtualDisplay = aux.isPreparing,
+            turnTest = aux.turnTest,
+            validationError = aux.error ?: telemetry.errorMessage
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
         initialValue = DexStreamUiState()
+    )
+
+    private data class AuxUiData(
+        val shizukuStatus: ShizukuStatus,
+        val isPreparing: Boolean,
+        val error: String?,
+        val turnTest: TurnTestState
     )
 
     fun updateRoomPin(pin: String) {
@@ -138,6 +156,61 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun updateMeteredApiUrl(url: String) {
+        turnTestState.value = TurnTestState()
+        viewModelScope.launch {
+            settingsRepository.saveMeteredApiUrl(url)
+        }
+    }
+
+    fun updateManualTurnUrl(url: String) {
+        turnTestState.value = TurnTestState()
+        viewModelScope.launch {
+            settingsRepository.saveManualTurnUrl(url)
+        }
+    }
+
+    fun updateManualTurnUsername(username: String) {
+        turnTestState.value = TurnTestState()
+        viewModelScope.launch {
+            settingsRepository.saveManualTurnUsername(username)
+        }
+    }
+
+    fun updateManualTurnPassword(password: String) {
+        turnTestState.value = TurnTestState()
+        viewModelScope.launch {
+            settingsRepository.saveManualTurnPassword(password)
+        }
+    }
+
+    fun testTurnCredentials() {
+        if (turnTestState.value.isTesting) return
+        val currentSettings = uiState.value.settings
+        turnTestState.value = TurnTestState(isTesting = true)
+
+        viewModelScope.launch {
+            val resolved = TurnIceConfigResolver.resolve(currentSettings)
+            turnTestState.value = when {
+                !resolved.warningMessage.isNullOrBlank() -> TurnTestState(
+                    isTesting = false,
+                    feedback = resolved.warningMessage,
+                    isError = true
+                )
+                resolved.turnCount > 0 -> TurnTestState(
+                    isTesting = false,
+                    feedback = "OK: ${resolved.turnCount} servidor(es) TURN + 3 STUN prontos para sincronizar com o Tesla.",
+                    isError = false
+                )
+                else -> TurnTestState(
+                    isTesting = false,
+                    feedback = "Apenas 3 servidores STUN ativos (sem TURN). Para Hotspot CGNAT, cole a URL API da Metered.ca ou configure TURN manual.",
+                    isError = true
+                )
+            }
+        }
+    }
+
     fun refreshDisplays() {
         displayMonitor.refresh()
     }
@@ -162,14 +235,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * One-Click Start Flow:
-     * - If a secondary Display (displayId > 0) is already attached (USB-C / HDMI / active DeX),
-     *   auto-selects it and triggers MediaProjection immediately.
-     * - If no secondary Display is active and Shizuku is Active, creates the simulated display
-     *   at the selected resolution (1080p or 2K QHD), listens for DisplayManager.onDisplayAdded
-     *   (+ 1000ms settle), auto-selects the new Display ID, and triggers MediaProjection.
-     */
     fun prepareOneClickStart(
         onDisplayReady: (displayId: Int, createdVirtualDisplay: Boolean) -> Unit
     ) {
@@ -188,7 +253,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
             val freshDisplays = displayMonitor.refresh()
             val secondaryDisplays = freshDisplays.filter { it.isDexCandidate }
 
-            // Fast path: external or simulated secondary display is already active
             if (secondaryDisplays.isNotEmpty()) {
                 val preferredId = secondaryDisplays
                     .firstOrNull { it.displayId == current.settings.selectedDisplayId }
@@ -200,13 +264,11 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
                 return@launch
             }
 
-            // Test mode fallback: user explicitly enabled primary screen
             if (current.settings.allowPrimaryForTest) {
                 onDisplayReady(Display.DEFAULT_DISPLAY, false)
                 return@launch
             }
 
-            // One-Click Shizuku path: create simulated secondary display automatically
             when (ShizukuDisplayManager.refreshStatus()) {
                 ShizukuStatus.ACTIVE -> {
                     preparingVirtualDisplay.value = true

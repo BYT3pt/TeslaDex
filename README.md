@@ -43,12 +43,7 @@ Sistema **GitHub Pages (HTTPS porta 443)** + **WebRTC Peer-to-Peer (PeerJS)** pa
 
 ## 2. Como Usar no Carro (Galaxy S26 Ultra + Tesla Model 3)
 
-1. **Wi-Fi P2P Local:** Ligue o Wi-Fi do Tesla ao Hotspot do Galaxy S26 Ultra (com dados móveis ativos no telemóvel apenas para abrir a página HTTPS do GitHub Pages e fazer o handshake inicial de ~2 KB no `0.peerjs.com`). Assim que o WebRTC negocia, os candidatos ICE locais (`Wi-Fi P2P`) assumem o transporte do vídeo 2K 60 FPS diretamente pelo Wi-Fi sem gastar dados móveis.
-2. **Áudio Bluetooth:** Emparelhe o S26 Ultra ao Tesla por Bluetooth e selecione **Tesla Model 3** em **Definições do Samsung DeX → Saída de áudio** (ou **Saída de multimédia**).
-3. **Ecrã Secundário DeX 2K:** Ative o ecrã virtual `2560×1440` via **SecondScreen + Shizuku** (ou ligue um **HDMI Dummy Plug** USB-C).
-4. **Na App DeXLink (S26 Ultra):**
-   - Defina o PIN de 4 dígitos (default `1234` → `dexlink-sender-1234`).
-   - Selecione o **Display ID secundário**, escolha **2K (2560×1440)** e toque em **Iniciar Transmissão DeX** (escolha sempre **«Ecrã inteiro»** no diálogo do Android 14/15/16).
-5. **No Browser do Tesla Model 3:**
-   - Abra `https://<teu-utilizador>.github.io/<teu-repo>/`, introduza o PIN (`1234`) e toque em **Conectar Monitor**.
-   - O vídeo WebRTC é descodificado num `<video>` oculto e desenhado em `<canvas>` a 60 FPS para não ser bloqueado em movimento (`Drive`), com Fullscreen, WakeLock e HUD auto-ocultável em 5 segundos.
+1. **Hotspot CGNAT + TURN Dinâmico (Metered.ca):** Na app Android **DeXLink**, cole a sua URL gratuita da API do Metered.ca (`https://<app>.metered.live/api/v1/turn/credentials?apiKey=<KEY>`) ou configure um servidor TURN manual e carregue em **Testar TURN**. Os servidores TURN são sincronizados automaticamente com o browser do Tesla no handshake PeerJS (sem editar código), mantendo `stun.l.google.com`, `stun1.l.google.com` e `stun.cloudflare.com` como fallback STUN.
+2. **Modo One-Click com Shizuku:** Autorize o badge **Shizuku** no topo da app para que **Iniciar Transmissão DeX** crie automaticamente o ecrã virtual `2560×1440` ou `1920×1080`, selecione o `Display ID` do DeX e limpe tudo ao carregar em **Parar Transmissão** (mantendo seleção manual para adaptadores USB-C / HDMI Dummy Plug).
+3. **Áudio Bluetooth:** Emparelhe o S26 Ultra ao Tesla por Bluetooth e selecione **Tesla Model 3** em **Definições do Samsung DeX → Saída de áudio**.
+4. **No Browser do Tesla Model 3:** Abra `https://<teu-utilizador>.github.io/<teu-repo>/`, introduza o PIN (`1234`) e toque em **Conectar Monitor**. Verifique na app Android os contadores `host`, `srflx` e `relay` para confirmar imediatamente a autenticação TURN.
