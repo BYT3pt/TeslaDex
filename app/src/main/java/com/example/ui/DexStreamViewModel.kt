@@ -5,8 +5,10 @@ import android.view.Display
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.DisplayMonitor
+import com.example.data.HotspotNetworkMonitor
 import com.example.data.StreamSettingsRepository
 import com.example.model.DisplayOption
+import com.example.model.HotspotNetworkInfo
 import com.example.model.ResolutionPreset
 import com.example.model.StreamSettings
 import com.example.model.StreamTelemetry
@@ -20,20 +22,16 @@ import kotlinx.coroutines.launch
 
 data class DexStreamUiState(
     val settings: StreamSettings = StreamSettings(),
+    val networkInfo: HotspotNetworkInfo = HotspotNetworkInfo(),
     val displays: List<DisplayOption> = emptyList(),
     val effectiveSelectedDisplayId: Int? = null,
     val hasSecondaryDexDisplay: Boolean = false,
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val validationError: String? = null
 ) {
-    val isWssUrlValid: Boolean
-        get() {
-            val trimmed = settings.wssUrl.trim()
-            return trimmed.startsWith("wss://", ignoreCase = true) && trimmed.length > 9
-        }
-
+    // PIN is optional: empty means direct immediate connection; otherwise 4 to 8 digits
     val isPinValid: Boolean
-        get() = settings.roomPin.matches(Regex("^[0-9]{4,8}$"))
+        get() = settings.roomPin.isEmpty() || settings.roomPin.matches(Regex("^[0-9]{4,8}$"))
 
     val isSelectedDisplayAllowed: Boolean
         get() {
@@ -42,30 +40,32 @@ data class DexStreamUiState(
             return option.isDexCandidate || settings.allowPrimaryForTest
         }
 
-    val canStartStreaming: Boolean
-        get() = !telemetry.isActive && isWssUrlValid && isPinValid && isSelectedDisplayAllowed
+    val canStartServer: Boolean
+        get() = !telemetry.isActive && isPinValid && isSelectedDisplayAllowed
 }
 
 class DexStreamViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepository = StreamSettingsRepository(application)
     private val displayMonitor = DisplayMonitor(application)
+    private val networkMonitor = HotspotNetworkMonitor(application)
     private val transientError = MutableStateFlow<String?>(null)
 
     init {
         displayMonitor.start()
+        networkMonitor.start()
     }
 
     val uiState: StateFlow<DexStreamUiState> = combine(
         settingsRepository.settingsFlow,
+        networkMonitor.networkInfo,
         displayMonitor.displays,
         ScreenCaptureService.telemetry,
         transientError
-    ) { settings, displays, telemetry, error ->
+    ) { settings, networkInfo, displays, telemetry, error ->
         val secondaryDisplays = displays.filter { it.isDexCandidate }
         val hasSecondary = secondaryDisplays.isNotEmpty()
 
-        // Never auto-target Display.DEFAULT_DISPLAY when a Samsung DeX secondary display exists
         val resolvedDisplayId = when {
             displays.any { it.displayId == settings.selectedDisplayId && (it.isDexCandidate || settings.allowPrimaryForTest) } ->
                 settings.selectedDisplayId
@@ -76,6 +76,7 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
 
         DexStreamUiState(
             settings = settings,
+            networkInfo = networkInfo,
             displays = displays,
             effectiveSelectedDisplayId = resolvedDisplayId,
             hasSecondaryDexDisplay = hasSecondary,
@@ -87,13 +88,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         started = SharingStarted.WhileSubscribed(5000L),
         initialValue = DexStreamUiState()
     )
-
-    fun updateWssUrl(url: String) {
-        transientError.value = null
-        viewModelScope.launch {
-            settingsRepository.saveWssUrl(url)
-        }
-    }
 
     fun updateRoomPin(pin: String) {
         transientError.value = null
@@ -144,12 +138,17 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         displayMonitor.refresh()
     }
 
+    fun refreshNetwork() {
+        networkMonitor.refresh()
+    }
+
     fun reportValidationError(message: String?) {
         transientError.value = message
     }
 
     override fun onCleared() {
         displayMonitor.stop()
+        networkMonitor.stop()
         super.onCleared()
     }
 }

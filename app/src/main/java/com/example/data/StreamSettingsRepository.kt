@@ -14,13 +14,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.dexLinkDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "dexlink_settings"
+    name = "dexlink_local_settings"
 )
 
 class StreamSettingsRepository(private val context: Context) {
 
     private object Keys {
-        val WSS_URL = stringPreferencesKey("wss_url")
         val ROOM_PIN = stringPreferencesKey("room_pin")
         val RESOLUTION = stringPreferencesKey("resolution")
         val JPEG_QUALITY = intPreferencesKey("jpeg_quality")
@@ -30,17 +29,12 @@ class StreamSettingsRepository(private val context: Context) {
 
     val settingsFlow: Flow<StreamSettings> = context.dexLinkDataStore.data.map { prefs ->
         StreamSettings(
-            wssUrl = prefs[Keys.WSS_URL] ?: "wss://meu-dex.onrender.com",
-            roomPin = prefs[Keys.ROOM_PIN] ?: "1234",
+            roomPin = prefs[Keys.ROOM_PIN] ?: "",
             resolution = ResolutionPreset.fromName(prefs[Keys.RESOLUTION]),
-            jpegQuality = (prefs[Keys.JPEG_QUALITY] ?: 80).coerceIn(60, 90),
+            jpegQuality = (prefs[Keys.JPEG_QUALITY] ?: 75).coerceIn(60, 90),
             selectedDisplayId = prefs[Keys.SELECTED_DISPLAY_ID] ?: -1,
             allowPrimaryForTest = prefs[Keys.ALLOW_PRIMARY_TEST] ?: false
         )
-    }
-
-    suspend fun saveWssUrl(url: String) {
-        context.dexLinkDataStore.edit { it[Keys.WSS_URL] = url.trim() }
     }
 
     suspend fun saveRoomPin(pin: String) {

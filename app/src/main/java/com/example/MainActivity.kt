@@ -52,7 +52,6 @@ class MainActivity : ComponentActivity() {
                             context = this,
                             resultCode = result.resultCode,
                             resultData = data,
-                            wssUrl = uiState.settings.wssUrl,
                             roomPin = uiState.settings.roomPin,
                             resolution = uiState.settings.resolution,
                             jpegQuality = uiState.settings.jpegQuality,
@@ -68,8 +67,6 @@ class MainActivity : ComponentActivity() {
                     val selectedDisplayId = uiState.effectiveSelectedDisplayId
                     if (selectedDisplayId == null || !uiState.isSelectedDisplayAllowed) {
                         viewModel.reportValidationError(getString(R.string.error_primary_blocked))
-                    } else if (!uiState.isWssUrlValid) {
-                        viewModel.reportValidationError(getString(R.string.error_invalid_wss))
                     } else if (!uiState.isPinValid) {
                         viewModel.reportValidationError(getString(R.string.error_invalid_pin))
                     } else {
@@ -84,7 +81,6 @@ class MainActivity : ComponentActivity() {
                                 projectionManager.createScreenCaptureIntent()
                             }
 
-                        // Target the selected Samsung DeX secondary displayId when supported by One UI / Android
                         val options: ActivityOptionsCompat? =
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                                 selectedDisplayId != Display.DEFAULT_DISPLAY
@@ -109,19 +105,18 @@ class MainActivity : ComponentActivity() {
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { _ ->
-                    // Proceed with screen capture consent even if notification is denied; FGS still runs
                     launchMediaProjectionConsent()
                 }
 
                 DexStreamScreen(
                     uiState = uiState,
-                    onWssUrlChange = viewModel::updateWssUrl,
                     onRoomPinChange = viewModel::updateRoomPin,
                     onResolutionSelect = viewModel::selectResolution,
                     onJpegQualityChange = viewModel::updateJpegQuality,
                     onDisplaySelect = viewModel::selectDisplay,
                     onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
                     onRefreshDisplays = viewModel::refreshDisplays,
+                    onRefreshNetwork = viewModel::refreshNetwork,
                     onStartStreaming = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             ContextCompat.checkSelfPermission(

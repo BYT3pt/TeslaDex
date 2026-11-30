@@ -1,14 +1,12 @@
 'use strict';
 
 (() => {
-  const PIN_REGEX = /^[0-9]{4,8}$/;
   const HUD_HIDE_DELAY_MS = 5000;
-  const PING_INTERVAL_MS = 2000;
+  const PING_INTERVAL_MS = 15000; // 15s keep-alive ping/pong for Tesla browser
   const RECONNECT_BASE_MS = 500;
-  const RECONNECT_MAX_MS = 4000;
-  const STORAGE_PIN_KEY = 'dexlink_last_room_pin';
+  const RECONNECT_MAX_MS = 3500;
+  const STORAGE_PIN_KEY = 'dexlink_local_pin';
 
-  // DOM Elements
   const canvas = document.getElementById('dexCanvas');
   const ctx = canvas.getContext('2d', {
     alpha: false,
@@ -16,14 +14,15 @@
   });
 
   const connectOverlay = document.getElementById('connectOverlay');
+  const connectDesc = document.getElementById('connectDesc');
   const connectForm = document.getElementById('connectForm');
+  const pinFieldGroup = document.getElementById('pinFieldGroup');
   const roomPinInput = document.getElementById('roomPinInput');
   const connectError = document.getElementById('connectError');
   const preFullscreenBtn = document.getElementById('preFullscreenBtn');
   const preWakeLockBtn = document.getElementById('preWakeLockBtn');
 
   const waitingOverlay = document.getElementById('waitingOverlay');
-  const waitingRoomPin = document.getElementById('waitingRoomPin');
   const waitingSubtext = document.getElementById('waitingSubtext');
 
   const hud = document.getElementById('hud');
@@ -37,9 +36,9 @@
   const hudWakeLockBtn = document.getElementById('hudWakeLockBtn');
   const hudDisconnectBtn = document.getElementById('hudDisconnectBtn');
 
-  // Stream & rendering state
   let ws = null;
-  let activeRoomPin = '';
+  let pinRequired = false;
+  let activePin = '';
   let intentionallyDisconnected = true;
   let reconnectAttempts = 0;
   let reconnectTimer = null;
@@ -47,7 +46,7 @@
   let hudHideTimer = null;
   let wakeLockSentinel = null;
 
-  // High-performance GPU decode / rAF pipeline state
+  // High-performance GPU decode / rAF pipeline (latest-frame-wins, zero queue)
   let latestRawBuffer = null;
   let isDecoding = false;
   let readyBitmap = null;
@@ -55,13 +54,12 @@
   let lastBitmapWidth = 0;
   let lastBitmapHeight = 0;
 
-  // Real FPS & latency telemetry
+  // Real rendered FPS & latency metrics
   let renderedFramesThisSec = 0;
   let lastFpsTick = performance.now();
   let lastRttMs = null;
   let lastDecodeMs = 0;
 
-  // Resize canvas backing buffer cleanly to match viewport crispness
   function syncCanvasSize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const targetW = Math.max(1, Math.floor(window.innerWidth * dpr));
@@ -80,7 +78,6 @@
     hasDrawnFrame = false;
   }
 
-  // Async GPU decode pipeline: always decode only the newest frame, never queue stale frames
   async function pumpDecodeQueue() {
     if (isDecoding || !latestRawBuffer) return;
 
@@ -94,13 +91,12 @@
       const bitmap = await createImageBitmap(blob);
       lastDecodeMs = Math.round(performance.now() - t0);
 
-      // If an older decoded bitmap was never presented by rAF, close it immediately to prevent leaks
       if (readyBitmap) {
         readyBitmap.close();
       }
       readyBitmap = bitmap;
     } catch (_) {
-      // Malformed or truncated frame dropped silently
+      // Ignore corrupted partial frame
     } finally {
       isDecoding = false;
       if (latestRawBuffer) {
@@ -109,7 +105,6 @@
     }
   }
 
-  // Main 60Hz+ render loop bound to display VSync
   function renderLoop(now) {
     if (readyBitmap) {
       const bitmap = readyBitmap;
@@ -126,12 +121,10 @@
           lastBitmapHeight = bh;
           hudResolution.textContent = `${bw}×${bh}`;
           hudResWrap.classList.remove('hidden');
-          // Clear letterbox bars when source resolution changes
           ctx.fillStyle = '#000000';
           ctx.fillRect(0, 0, cw, ch);
         }
 
-        // Aspect-ratio-preserving crisp fit (no stretch on Tesla screen)
         const scale = Math.min(cw / bw, ch / bh);
         const drawW = Math.round(bw * scale);
         const drawH = Math.round(bh * scale);
@@ -147,11 +140,11 @@
         if (!hasDrawnFrame) {
           hasDrawnFrame = true;
           waitingOverlay.classList.add('hidden');
-          setHudState('live', 'EM DIRETO');
+          setHudState('live', 'LOCAL 2K');
           scheduleHudAutoHide();
         }
       } finally {
-        // MANDATORY: release GPU texture memory immediately after drawImage
+        // Mandatory GPU bitmap release to prevent memory leaks in Tesla Chromium
         bitmap.close();
       }
     }
@@ -166,6 +159,8 @@
       if (lastRttMs !== null) {
         const estimatedLatency = Math.max(1, Math.round(lastRttMs / 2) + lastDecodeMs);
         hudLatency.textContent = `${estimatedLatency} ms`;
+      } else if (hasDrawnFrame) {
+        hudLatency.textContent = `${Math.max(1, lastDecodeMs)} ms`;
       }
     }
 
@@ -201,7 +196,6 @@
     }, HUD_HIDE_DELAY_MS);
   }
 
-  // Fullscreen management
   async function toggleFullscreen() {
     try {
       if (!document.fullscreenElement) {
@@ -210,16 +204,13 @@
         await document.exitFullscreen();
       }
     } catch (_) {
-      // Some car browser builds handle fullscreen natively via theatre/URL bar
+      // Ignore if unsupported
     }
     updateToolButtonStates();
   }
 
-  // Screen Wake Lock API (keeps Tesla display awake if supported)
   async function requestWakeLock() {
-    if (!('wakeLock' in navigator)) {
-      return false;
-    }
+    if (!('wakeLock' in navigator)) return false;
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
       wakeLockSentinel.addEventListener('release', () => {
@@ -255,7 +246,6 @@
 
     preFullscreenBtn.classList.toggle('active', isFs);
     hudFullscreenBtn.classList.toggle('active', isFs);
-
     preWakeLockBtn.classList.toggle('active', isWl);
     hudWakeLockBtn.classList.toggle('active', isWl);
 
@@ -268,9 +258,11 @@
     }
   }
 
-  function buildWebSocketUrl(roomPin) {
+  // Always match current page protocol (http -> ws, https -> wss) & host automatically
+  function buildLocalWebSocketUrl(pin) {
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${wsProtocol}//${window.location.host}/?role=viewer&room=${encodeURIComponent(roomPin)}`;
+    const query = pin ? `?pin=${encodeURIComponent(pin)}` : '';
+    return `${wsProtocol}//${window.location.host}/ws${query}`;
   }
 
   function stopTimers() {
@@ -280,32 +272,38 @@
     reconnectTimer = null;
   }
 
+  function sendPing(socket) {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      try {
+        socket.send(JSON.stringify({ type: 'ping', ts: performance.now() }));
+      } catch (_) {
+        // Ignore
+      }
+    }
+  }
+
   function connectSocket() {
-    if (intentionallyDisconnected || !activeRoomPin) return;
+    if (intentionallyDisconnected) return;
 
     stopTimers();
     setHudState('wait', reconnectAttempts > 0 ? 'A RECONECTAR' : 'A LIGAR');
 
-    const url = buildWebSocketUrl(activeRoomPin);
-    const socket = new WebSocket(url);
+    const socket = new WebSocket(buildLocalWebSocketUrl(activePin));
     socket.binaryType = 'arraybuffer';
     ws = socket;
 
     socket.addEventListener('open', () => {
       reconnectAttempts = 0;
-      setHudState(hasDrawnFrame ? 'live' : 'wait', hasDrawnFrame ? 'EM DIRETO' : 'AGUARDAR DEX');
-      waitingSubtext.textContent = 'A aguardar sinal 2K do Samsung DeX no Galaxy S26 Ultra…';
+      setHudState(hasDrawnFrame ? 'live' : 'wait', hasDrawnFrame ? 'LOCAL 2K' : 'LIGADO');
+      waitingSubtext.textContent = 'Ligado ao Hotspot do Galaxy S26 Ultra. A aguardar imagem do DeX…';
 
-      pingTimer = setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping', ts: performance.now() }));
-        }
-      }, PING_INTERVAL_MS);
+      // Measure initial RTT right away, then keep-alive ping/pong every 15 seconds
+      setTimeout(() => sendPing(socket), 600);
+      pingTimer = setInterval(() => sendPing(socket), PING_INTERVAL_MS);
     });
 
     socket.addEventListener('message', (event) => {
       if (event.data instanceof ArrayBuffer) {
-        // Keep only the newest frame buffer; previous unread buffer is dropped immediately
         latestRawBuffer = event.data;
         pumpDecodeQueue();
         return;
@@ -316,21 +314,12 @@
           const msg = JSON.parse(event.data);
           if (msg.type === 'pong' && typeof msg.ts === 'number') {
             lastRttMs = Math.max(1, Math.round(performance.now() - msg.ts));
-          } else if (msg.type === 'room_status') {
-            if (!msg.senderOnline) {
-              hasDrawnFrame = false;
-              waitingOverlay.classList.remove('hidden');
-              waitingSubtext.textContent = 'A aguardar transmissão da app DeXLink no telemóvel…';
-              setHudState('wait', 'AGUARDAR DEX');
-              hudFps.textContent = '0 FPS';
-              revealHud();
-            } else if (msg.senderMeta && msg.senderMeta.width > 0) {
-              hudResolution.textContent = `${msg.senderMeta.width}×${msg.senderMeta.height}`;
-              hudResWrap.classList.remove('hidden');
-            }
+          } else if (msg.type === 'server_meta' && msg.width > 0 && msg.height > 0) {
+            hudResolution.textContent = `${msg.width}×${msg.height}`;
+            hudResWrap.classList.remove('hidden');
           }
         } catch (_) {
-          // Ignore invalid JSON
+          // Ignore malformed control payload
         }
       }
     });
@@ -342,13 +331,13 @@
       if (intentionallyDisconnected) return;
 
       if (event.code === 4001) {
-        disconnectToPinScreen('PIN da sala rejeitado pelo servidor.');
+        disconnectToOverlay('PIN incorreto. Verifique o PIN na app DeXLink do telemóvel.');
         return;
       }
 
-      // Silent auto-reconnect for cellular/LTE fluctuations in Tesla Model 3
+      // Silent auto-reconnect on local Wi-Fi hiccups
       setHudState('offline', 'A RECONECTAR');
-      const delay = Math.min(RECONNECT_BASE_MS * Math.pow(1.7, reconnectAttempts), RECONNECT_MAX_MS);
+      const delay = Math.min(RECONNECT_BASE_MS * Math.pow(1.6, reconnectAttempts), RECONNECT_MAX_MS);
       reconnectAttempts += 1;
       reconnectTimer = setTimeout(connectSocket, delay);
     });
@@ -362,23 +351,24 @@
     });
   }
 
-  function startSession(roomPin) {
-    activeRoomPin = roomPin;
+  function startSession(pin) {
+    activePin = (pin || '').replace(/\D/g, '').trim();
     intentionallyDisconnected = false;
     reconnectAttempts = 0;
     lastRttMs = null;
     lastBitmapWidth = 0;
     lastBitmapHeight = 0;
 
-    try {
-      localStorage.setItem(STORAGE_PIN_KEY, roomPin);
-    } catch (_) {
-      // Ignore storage restriction
+    if (activePin) {
+      try {
+        localStorage.setItem(STORAGE_PIN_KEY, activePin);
+      } catch (_) {
+        // Ignore
+      }
     }
 
     connectError.classList.add('hidden');
     connectOverlay.classList.add('hidden');
-    waitingRoomPin.textContent = roomPin;
     waitingOverlay.classList.remove('hidden');
     hud.classList.remove('hidden');
     hud.classList.remove('hud-faded');
@@ -389,7 +379,7 @@
     scheduleHudAutoHide();
   }
 
-  function disconnectToPinScreen(errorMessage) {
+  function disconnectToOverlay(errorMessage) {
     intentionallyDisconnected = true;
     stopTimers();
     clearTimeout(hudHideTimer);
@@ -423,27 +413,24 @@
     }
   }
 
-  // Form submit
   connectForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    const cleanedPin = roomPinInput.value.replace(/\D/g, '').trim();
-    roomPinInput.value = cleanedPin;
+    const cleaned = roomPinInput.value.replace(/\D/g, '').trim();
+    roomPinInput.value = cleaned;
 
-    if (!PIN_REGEX.test(cleanedPin)) {
-      connectError.textContent = 'Introduza um PIN numérico entre 4 e 8 dígitos.';
+    if (pinRequired && cleaned.length < 4) {
+      connectError.textContent = 'Introduza o PIN numérico definido no telemóvel.';
       connectError.classList.remove('hidden');
       return;
     }
 
-    startSession(cleanedPin);
+    startSession(cleaned);
   });
 
-  // Restrict PIN input to digits only
   roomPinInput.addEventListener('input', () => {
     roomPinInput.value = roomPinInput.value.replace(/\D/g, '');
   });
 
-  // Button listeners
   preFullscreenBtn.addEventListener('click', toggleFullscreen);
   hudFullscreenBtn.addEventListener('click', () => {
     toggleFullscreen();
@@ -456,9 +443,8 @@
     scheduleHudAutoHide();
   });
 
-  hudDisconnectBtn.addEventListener('click', () => disconnectToPinScreen(''));
+  hudDisconnectBtn.addEventListener('click', () => disconnectToOverlay(''));
 
-  // Tap/pointer reveals HUD for 5s without sending any touch events upstream
   ['pointerdown', 'touchstart', 'mousemove'].forEach((evt) => {
     window.addEventListener(evt, revealHud, { passive: true });
   });
@@ -472,17 +458,38 @@
 
   window.addEventListener('resize', syncCanvasSize);
 
-  // Restore saved PIN & initialize render loop
-  try {
-    const savedPin = localStorage.getItem(STORAGE_PIN_KEY);
-    if (savedPin && PIN_REGEX.test(savedPin)) {
-      roomPinInput.value = savedPin;
+  async function bootstrap() {
+    syncCanvasSize();
+    updateToolButtonStates();
+    requestAnimationFrame(renderLoop);
+
+    try {
+      const savedPin = localStorage.getItem(STORAGE_PIN_KEY);
+      if (savedPin) roomPinInput.value = savedPin;
+    } catch (_) {
+      // Ignore
     }
-  } catch (_) {
-    // Ignore
+
+    // Query local Ktor server to know if PIN is required or direct immediate connection is enabled
+    try {
+      const res = await fetch('/api/info', { cache: 'no-store' });
+      if (res.ok) {
+        const info = await res.json();
+        pinRequired = Boolean(info.pinRequired);
+        if (!pinRequired) {
+          pinFieldGroup.classList.add('hidden');
+          connectDesc.textContent = 'Ligação direta ativa na rede local do Galaxy S26 Ultra.';
+          // Immediate zero-friction connection when no PIN is configured
+          startSession('');
+          return;
+        }
+      }
+    } catch (_) {
+      // Fallback to showing connect overlay
+    }
+
+    connectOverlay.classList.remove('hidden');
   }
 
-  syncCanvasSize();
-  updateToolButtonStates();
-  requestAnimationFrame(renderLoop);
+  bootstrap();
 })();

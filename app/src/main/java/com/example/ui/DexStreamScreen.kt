@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
@@ -29,25 +32,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,7 +66,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,6 +78,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -79,35 +88,38 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.model.ConnectionState
 import com.example.model.DisplayOption
+import com.example.model.HotspotNetworkInfo
 import com.example.model.ResolutionPreset
+import com.example.model.ServerState
 import com.example.model.StreamTelemetry
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 @Composable
 fun DexStreamScreen(
     uiState: DexStreamUiState,
-    onWssUrlChange: (String) -> Unit,
     onRoomPinChange: (String) -> Unit,
     onResolutionSelect: (ResolutionPreset) -> Unit,
     onJpegQualityChange: (Int) -> Unit,
     onDisplaySelect: (DisplayOption) -> Unit,
     onAllowPrimaryToggle: (Boolean) -> Unit,
     onRefreshDisplays: () -> Unit,
+    onRefreshNetwork: () -> Unit,
     onStartStreaming: () -> Unit,
     onStopStreaming: () -> Unit
 ) {
-    val isStreaming = uiState.telemetry.isActive
+    val isServerRunning = uiState.telemetry.isActive
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         bottomBar = {
             StreamActionBottomBar(
-                isStreaming = isStreaming,
-                canStart = uiState.canStartStreaming,
+                isStreaming = isServerRunning,
+                canStart = uiState.canStartServer,
                 selectedDisplayId = uiState.effectiveSelectedDisplayId,
                 resolution = uiState.settings.resolution,
                 onStartClick = onStartStreaming,
@@ -142,15 +154,12 @@ fun DexStreamScreen(
                     }
                 }
 
-                item(key = "relay_config") {
-                    RelayConnectionCard(
-                        wssUrl = uiState.settings.wssUrl,
-                        roomPin = uiState.settings.roomPin,
-                        isWssUrlValid = uiState.isWssUrlValid,
-                        isPinValid = uiState.isPinValid,
-                        enabled = !isStreaming,
-                        onWssUrlChange = onWssUrlChange,
-                        onRoomPinChange = onRoomPinChange
+                item(key = "tesla_address") {
+                    TeslaAddressCard(
+                        networkInfo = uiState.networkInfo,
+                        isServerRunning = isServerRunning,
+                        httpsEnabled = uiState.telemetry.httpsPort != null,
+                        onRefreshNetwork = onRefreshNetwork
                     )
                 }
 
@@ -160,7 +169,7 @@ fun DexStreamScreen(
                         selectedDisplayId = uiState.effectiveSelectedDisplayId,
                         hasSecondaryDexDisplay = uiState.hasSecondaryDexDisplay,
                         allowPrimaryForTest = uiState.settings.allowPrimaryForTest,
-                        enabled = !isStreaming,
+                        enabled = !isServerRunning,
                         onDisplaySelect = onDisplaySelect,
                         onAllowPrimaryToggle = onAllowPrimaryToggle,
                         onRefreshDisplays = onRefreshDisplays
@@ -171,9 +180,18 @@ fun DexStreamScreen(
                     EncodingPipelineCard(
                         selectedResolution = uiState.settings.resolution,
                         jpegQuality = uiState.settings.jpegQuality,
-                        resolutionEnabled = !isStreaming,
+                        resolutionEnabled = !isServerRunning,
                         onResolutionSelect = onResolutionSelect,
                         onJpegQualityChange = onJpegQualityChange
+                    )
+                }
+
+                item(key = "access_pin") {
+                    OptionalPinCard(
+                        roomPin = uiState.settings.roomPin,
+                        isPinValid = uiState.isPinValid,
+                        enabled = !isServerRunning,
+                        onRoomPinChange = onRoomPinChange
                     )
                 }
 
@@ -189,21 +207,20 @@ fun DexStreamScreen(
 private fun CockpitHeroCard(telemetry: StreamTelemetry) {
     val statusColor by animateColorAsState(
         targetValue = when (telemetry.state) {
-            ConnectionState.STREAMING -> MaterialTheme.colorScheme.secondary
-            ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> MaterialTheme.colorScheme.tertiary
-            ConnectionState.ERROR -> MaterialTheme.colorScheme.error
-            ConnectionState.IDLE -> MaterialTheme.colorScheme.primary
+            ServerState.RUNNING -> MaterialTheme.colorScheme.secondary
+            ServerState.STARTING -> MaterialTheme.colorScheme.tertiary
+            ServerState.ERROR -> MaterialTheme.colorScheme.error
+            ServerState.IDLE -> MaterialTheme.colorScheme.primary
         },
         animationSpec = spring(),
         label = "status_color"
     )
 
     val statusText = when (telemetry.state) {
-        ConnectionState.IDLE -> stringResource(R.string.status_idle)
-        ConnectionState.CONNECTING -> stringResource(R.string.status_connecting)
-        ConnectionState.STREAMING -> stringResource(R.string.status_streaming)
-        ConnectionState.RECONNECTING -> stringResource(R.string.status_reconnecting)
-        ConnectionState.ERROR -> stringResource(R.string.status_error)
+        ServerState.IDLE -> stringResource(R.string.status_idle)
+        ServerState.STARTING -> stringResource(R.string.status_starting)
+        ServerState.RUNNING -> stringResource(R.string.status_streaming)
+        ServerState.ERROR -> stringResource(R.string.status_error)
     }
 
     Card(
@@ -215,7 +232,7 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp)
+                .height(172.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.img_cockpit_hero_1796030495121),
@@ -274,7 +291,7 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
                     Icon(
                         imageVector = Icons.Filled.DirectionsCar,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -303,6 +320,12 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
 
 @Composable
 private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
+    val throughputText = if (telemetry.throughputMBps > 0.01f) {
+        String.format(Locale.US, "%.1f MB/s", telemetry.throughputMBps)
+    } else {
+        "0.0 MB/s"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -310,33 +333,27 @@ private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         TelemetryMetricTile(
+            label = stringResource(R.string.metric_tesla_clients),
+            value = "${telemetry.viewerCount}",
+            accent = if (telemetry.viewerCount > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(0.85f)
+        )
+        TelemetryMetricTile(
             label = stringResource(R.string.metric_fps),
             value = "${telemetry.fps}",
             accent = if (telemetry.fps >= 45) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(0.95f)
         )
         TelemetryMetricTile(
-            label = stringResource(R.string.metric_latency),
-            value = telemetry.latencyMs?.let { "${it}ms" } ?: "--",
+            label = stringResource(R.string.metric_throughput),
+            value = throughputText,
             accent = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(1.3f)
         )
         TelemetryMetricTile(
             label = stringResource(R.string.metric_dropped),
             value = "${telemetry.droppedFrames}",
             accent = if (telemetry.droppedFrames > 0L) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
-        )
-        TelemetryMetricTile(
-            label = stringResource(R.string.metric_bitrate),
-            value = if (telemetry.bitrateKbps > 0) "${telemetry.bitrateKbps}K" else "--",
-            accent = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f)
-        )
-        TelemetryMetricTile(
-            label = stringResource(R.string.metric_viewers),
-            value = "${telemetry.viewerCount}",
-            accent = if (telemetry.viewerCount > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(0.85f)
         )
     }
@@ -364,7 +381,7 @@ private fun TelemetryMetricTile(
                 text = value,
                 fontFamily = JetBrainsMonoFontFamily,
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 color = accent,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -378,6 +395,239 @@ private fun TelemetryMetricTile(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun TeslaAddressCard(
+    networkInfo: HotspotNetworkInfo,
+    isServerRunning: Boolean,
+    httpsEnabled: Boolean,
+    onRefreshNetwork: () -> Unit
+) {
+    val context = LocalContext.current
+    var copiedUrl by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedUrl) {
+        if (copiedUrl != null) {
+            delay(1800L)
+            copiedUrl = null
+        }
+    }
+
+    val copyToClipboard: (String) -> Unit = { url ->
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("DeXLink Tesla URL", url))
+        copiedUrl = url
+    }
+
+    val hasIp = !networkInfo.ipv4Address.isNullOrBlank()
+    val badgeColor = if (hasIp) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
+
+    SectionCard(
+        title = stringResource(R.string.section_tesla_address),
+        icon = Icons.Filled.WifiTethering,
+        headerAction = {
+            IconButton(
+                onClick = onRefreshNetwork,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("refresh_network_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = stringResource(R.string.cd_refresh_network),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = badgeColor.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                )
+                val badgeLabel = if (hasIp) {
+                    val ifaceSuffix = networkInfo.interfaceName?.let { " · $it" } ?: ""
+                    stringResource(R.string.hotspot_active_badge) + ifaceSuffix
+                } else {
+                    stringResource(R.string.hotspot_waiting_badge)
+                }
+                Text(
+                    text = badgeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeColor
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (!hasIp) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f))
+            ) {
+                Text(
+                    text = stringResource(R.string.hotspot_missing_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        } else {
+            val httpUrl = networkInfo.httpUrl.orEmpty()
+            val httpsUrl = networkInfo.httpsNipIoUrl.orEmpty()
+
+            AddressRowItem(
+                label = stringResource(R.string.label_http_primary),
+                url = httpUrl,
+                highlighted = true,
+                copied = copiedUrl == httpUrl,
+                testTag = "copy_http_url_button",
+                onCopy = { copyToClipboard(httpUrl) }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val httpsLabel = if (isServerRunning && httpsEnabled) {
+                stringResource(R.string.label_https_optional) + " · ATIVO"
+            } else {
+                stringResource(R.string.label_https_optional)
+            }
+            AddressRowItem(
+                label = httpsLabel,
+                url = httpsUrl,
+                highlighted = false,
+                copied = copiedUrl == httpsUrl,
+                testTag = "copy_https_url_button",
+                onCopy = { copyToClipboard(httpsUrl) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AddressRowItem(
+    label: String,
+    url: String,
+    highlighted: Boolean,
+    copied: Boolean,
+    testTag: String,
+    onCopy: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = if (highlighted) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant
+        },
+        border = BorderStroke(
+            width = if (highlighted) 1.5.dp else 1.dp,
+            color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = url,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (highlighted) 15.sp else 12.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onCopy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag(testTag)
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                    contentDescription = stringResource(R.string.cd_copy_url),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (copied) stringResource(R.string.action_copied) else stringResource(R.string.action_copy),
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionalPinCard(
+    roomPin: String,
+    isPinValid: Boolean,
+    enabled: Boolean,
+    onRoomPinChange: (String) -> Unit
+) {
+    SectionCard(
+        title = stringResource(R.string.section_access_pin),
+        icon = Icons.Outlined.Key
+    ) {
+        OutlinedTextField(
+            value = roomPin,
+            onValueChange = onRoomPinChange,
+            enabled = enabled,
+            singleLine = true,
+            label = { Text(stringResource(R.string.label_optional_pin)) },
+            placeholder = { Text(stringResource(R.string.placeholder_optional_pin)) },
+            isError = !isPinValid,
+            supportingText = {
+                Text(
+                    text = when {
+                        !isPinValid -> stringResource(R.string.error_invalid_pin)
+                        roomPin.isEmpty() -> stringResource(R.string.hint_pin_direct)
+                        else -> stringResource(R.string.hint_pin_protected)
+                    }
+                )
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("room_pin_input")
+        )
     }
 }
 
@@ -408,80 +658,6 @@ private fun ErrorAlertBanner(message: String) {
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
         }
-    }
-}
-
-@Composable
-private fun RelayConnectionCard(
-    wssUrl: String,
-    roomPin: String,
-    isWssUrlValid: Boolean,
-    isPinValid: Boolean,
-    enabled: Boolean,
-    onWssUrlChange: (String) -> Unit,
-    onRoomPinChange: (String) -> Unit
-) {
-    SectionCard(
-        title = stringResource(R.string.section_relay),
-        icon = Icons.Outlined.CloudUpload
-    ) {
-        OutlinedTextField(
-            value = wssUrl,
-            onValueChange = onWssUrlChange,
-            enabled = enabled,
-            singleLine = true,
-            label = { Text(stringResource(R.string.label_wss_url)) },
-            placeholder = { Text(stringResource(R.string.placeholder_wss_url)) },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Filled.Security,
-                    contentDescription = null,
-                    tint = if (isWssUrlValid) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            isError = wssUrl.isNotEmpty() && !isWssUrlValid,
-            supportingText = if (wssUrl.isNotEmpty() && !isWssUrlValid) {
-                { Text(stringResource(R.string.error_invalid_wss)) }
-            } else null,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("wss_url_input")
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = roomPin,
-            onValueChange = onRoomPinChange,
-            enabled = enabled,
-            singleLine = true,
-            label = { Text(stringResource(R.string.label_room_pin)) },
-            placeholder = { Text(stringResource(R.string.placeholder_room_pin)) },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Outlined.Key,
-                    contentDescription = null,
-                    tint = if (isPinValid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            isError = roomPin.isNotEmpty() && !isPinValid,
-            supportingText = if (roomPin.isNotEmpty() && !isPinValid) {
-                { Text(stringResource(R.string.error_invalid_pin)) }
-            } else null,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                unfocusedBorderColor = MaterialTheme.colorScheme.outline
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("room_pin_input")
-        )
     }
 }
 
@@ -584,19 +760,13 @@ private fun DisplaySelectorCard(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "ID ${display.displayId} · ${display.name}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                            }
+                            Text(
+                                text = "ID ${display.displayId} · ${display.name}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
 
                             Text(
                                 text = "${display.width} × ${display.height} · ${display.refreshRateHz} Hz · ${display.densityDpi} dpi",
@@ -924,12 +1094,14 @@ private fun StreamActionBottomBar(
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = if (isStreaming) {
-                        stringResource(R.string.action_stop_stream)
+                        stringResource(R.string.action_stop_server_stream)
                     } else {
                         val suffix = selectedDisplayId?.let { " · ID $it · ${resolution.shortLabel}" } ?: ""
-                        stringResource(R.string.action_start_stream) + suffix
+                        stringResource(R.string.action_start_server_stream) + suffix
                     },
-                    style = MaterialTheme.typography.labelLarge
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

@@ -18,22 +18,22 @@ import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
-import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
-import com.example.model.ConnectionState
+import com.example.data.HotspotNetworkMonitor
 import com.example.model.ResolutionPreset
+import com.example.model.ServerState
 import com.example.model.StreamTelemetry
+import com.example.server.LocalStreamServer
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.TimeUnit
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -49,32 +49,28 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString.Companion.toByteString
-import org.json.JSONObject
 
+/**
+ * Foreground Service (mediaProjection) hosting both:
+ * 1) Embedded Ktor Netty HTTP/HTTPS + WebSocket Server (0.0.0.0:8080 / 8443) serving assets/web/
+ * 2) Zero-queue 2K 60 FPS Samsung DeX MediaProjection + ImageReader -> JPEG broadcast pipeline
+ */
 class ScreenCaptureService : Service() {
 
     companion object {
-        const val ACTION_START = "com.example.action.START_CAPTURE"
-        const val ACTION_STOP = "com.example.action.STOP_CAPTURE"
-        const val ACTION_UPDATE_QUALITY = "com.example.action.UPDATE_QUALITY"
+        const val ACTION_START = "com.example.action.START_LOCAL_STREAM"
+        const val ACTION_STOP = "com.example.action.STOP_LOCAL_STREAM"
+        const val ACTION_UPDATE_QUALITY = "com.example.action.UPDATE_JPEG_QUALITY"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
-        const val EXTRA_WSS_URL = "extra_wss_url"
         const val EXTRA_ROOM_PIN = "extra_room_pin"
         const val EXTRA_RESOLUTION = "extra_resolution"
         const val EXTRA_JPEG_QUALITY = "extra_jpeg_quality"
         const val EXTRA_DISPLAY_ID = "extra_display_id"
 
-        private const val NOTIFICATION_CHANNEL_ID = "dexlink_capture_channel"
+        private const val NOTIFICATION_CHANNEL_ID = "dexlink_local_server_channel"
         private const val NOTIFICATION_ID = 4201
-        private const val MAX_OKHTTP_QUEUE_BYTES = 128L * 1024L
 
         private val _telemetry = MutableStateFlow(StreamTelemetry())
         val telemetry: StateFlow<StreamTelemetry> = _telemetry.asStateFlow()
@@ -83,7 +79,6 @@ class ScreenCaptureService : Service() {
             context: Context,
             resultCode: Int,
             resultData: Intent,
-            wssUrl: String,
             roomPin: String,
             resolution: ResolutionPreset,
             jpegQuality: Int,
@@ -92,8 +87,7 @@ class ScreenCaptureService : Service() {
             action = ACTION_START
             putExtra(EXTRA_RESULT_CODE, resultCode)
             putExtra(EXTRA_RESULT_DATA, resultData)
-            putExtra(EXTRA_WSS_URL, wssUrl)
-            putExtra(EXTRA_ROOM_PIN, roomPin)
+            putExtra(EXTRA_ROOM_PIN, roomPin.trim())
             putExtra(EXTRA_RESOLUTION, resolution.name)
             putExtra(EXTRA_JPEG_QUALITY, jpegQuality.coerceIn(60, 90))
             putExtra(EXTRA_DISPLAY_ID, displayId)
@@ -113,16 +107,7 @@ class ScreenCaptureService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val okHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .pingInterval(15, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
-
+    private var localServer: LocalStreamServer? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var mediaProjection: MediaProjection? = null
@@ -130,36 +115,25 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
-    @Volatile
-    private var webSocket: WebSocket? = null
-
     private val isRunning = AtomicBoolean(false)
-    private val isSocketOpen = AtomicBoolean(false)
     private val isSending = AtomicBoolean(false)
-    private val jpegQuality = AtomicInteger(80)
+    private val jpegQuality = AtomicInteger(75)
 
-    // Live frame counters
+    // Real-time counters
     private val sentFramesTotal = AtomicLong(0L)
     private val droppedFramesTotal = AtomicLong(0L)
     private val sentFramesWindow = AtomicInteger(0)
     private val sentBytesWindow = AtomicLong(0L)
 
-    // Reusable encode buffers (touched exclusively inside the guarded encode section)
+    // Reusable buffers to minimize GC pressure at 60 FPS
     private var paddedBitmap: Bitmap? = null
     private var croppedBitmap: Bitmap? = null
     private var cropCanvas: Canvas? = null
-    private val jpegOutStream = ByteArrayOutputStream(256 * 1024)
+    private val jpegOutStream = ByteArrayOutputStream(320 * 1024)
 
-    // Active session config
-    private var activeWssUrl: String = ""
-    private var activeRoomPin: String = ""
     private var activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K
     private var activeDisplayId: Int = Display.DEFAULT_DISPLAY
-
     private var telemetryJob: Job? = null
-    private var pingJob: Job? = null
-    private var reconnectJob: Job? = null
-    private var reconnectAttempt = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -167,10 +141,10 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_START -> handleStartCapture(intent)
             ACTION_UPDATE_QUALITY -> {
-                val updated = intent.getIntExtra(EXTRA_JPEG_QUALITY, 80).coerceIn(60, 90)
+                val updated = intent.getIntExtra(EXTRA_JPEG_QUALITY, 75).coerceIn(60, 90)
                 jpegQuality.set(updated)
+                localServer?.updateQualityMeta(updated)
                 _telemetry.update { it.copy(activeQuality = updated) }
-                sendSenderMetadata()
             }
             ACTION_STOP -> stopStreamingAndSelf()
         }
@@ -186,26 +160,24 @@ class ScreenCaptureService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        val wssUrl = intent.getStringExtra(EXTRA_WSS_URL).orEmpty().trim()
         val roomPin = intent.getStringExtra(EXTRA_ROOM_PIN).orEmpty().trim()
         val resolution = ResolutionPreset.fromName(intent.getStringExtra(EXTRA_RESOLUTION))
-        val quality = intent.getIntExtra(EXTRA_JPEG_QUALITY, 80).coerceIn(60, 90)
+        val quality = intent.getIntExtra(EXTRA_JPEG_QUALITY, 75).coerceIn(60, 90)
         val displayId = intent.getIntExtra(EXTRA_DISPLAY_ID, Display.DEFAULT_DISPLAY)
 
-        if (resultData == null || wssUrl.isBlank() || roomPin.isBlank()) {
+        if (resultData == null) {
             _telemetry.value = StreamTelemetry(
-                state = ConnectionState.ERROR,
-                errorMessage = "Configuração de captura inválida."
+                state = ServerState.ERROR,
+                errorMessage = "Permissão MediaProjection inválida."
             )
             stopSelf()
             return
         }
 
-        // Clean any prior capture session before starting a new one
         releaseCaptureResources()
+        localServer?.stop()
+        localServer = null
 
-        activeWssUrl = wssUrl
-        activeRoomPin = roomPin
         activeResolution = resolution
         activeDisplayId = displayId
         jpegQuality.set(quality)
@@ -215,10 +187,9 @@ class ScreenCaptureService : Service() {
         sentBytesWindow.set(0L)
         isSending.set(false)
         isRunning.set(true)
-        reconnectAttempt = 0
 
         createNotificationChannel()
-        val initialNotification = buildNotification("A ligar ao Relay (${resolution.shortLabel})…")
+        val initialNotification = buildNotification("A iniciar servidor local (${resolution.shortLabel})…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -230,22 +201,48 @@ class ScreenCaptureService : Service() {
         }
 
         _telemetry.value = StreamTelemetry(
-            state = ConnectionState.CONNECTING,
+            state = ServerState.STARTING,
             activeDisplayId = displayId,
             activeResolution = resolution,
             activeQuality = quality
         )
 
-        try {
-            startMediaProjectionPipeline(resultCode, resultData, displayId, resolution)
-            connectWebSocket()
-            startTelemetryLoop()
-        } catch (t: Throwable) {
-            _telemetry.value = StreamTelemetry(
-                state = ConnectionState.ERROR,
-                errorMessage = t.localizedMessage ?: "Falha ao iniciar MediaProjection."
-            )
-            stopStreamingAndSelf()
+        // Start embedded Ktor Server on IO dispatcher, then attach MediaProjection pipeline
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val hotspotIp = HotspotNetworkMonitor.detectBestLocalIpv4().ipv4Address
+                val server = LocalStreamServer(
+                    context = applicationContext,
+                    requiredPin = roomPin,
+                    initialWidth = resolution.width,
+                    initialHeight = resolution.height,
+                    initialQuality = quality,
+                    onViewerCountChanged = { count ->
+                        _telemetry.update { it.copy(viewerCount = count) }
+                    }
+                )
+                server.start(hotspotIp)
+                localServer = server
+
+                startMediaProjectionPipeline(resultCode, resultData, displayId, resolution)
+
+                _telemetry.update {
+                    it.copy(
+                        state = ServerState.RUNNING,
+                        httpPort = LocalStreamServer.HTTP_PORT,
+                        httpsPort = if (server.isHttpsEnabled) LocalStreamServer.HTTPS_PORT else null,
+                        errorMessage = null
+                    )
+                }
+
+                startTelemetryLoop()
+            } catch (t: Throwable) {
+                _telemetry.value = StreamTelemetry(
+                    state = ServerState.ERROR,
+                    errorMessage = t.localizedMessage ?: "Falha ao iniciar servidor local ou MediaProjection."
+                )
+                stopStreamingAndSelf()
+            }
         }
     }
 
@@ -266,7 +263,7 @@ class ScreenCaptureService : Service() {
             ?: throw IllegalStateException("MediaProjection não autorizado.")
         mediaProjection = projection
 
-        // Mandatory on Android 14+ (API 34+) BEFORE calling createVirtualDisplay
+        // Mandatory on Android 14/15/16 (API 34+) BEFORE createVirtualDisplay
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
                 if (isRunning.get()) {
@@ -293,7 +290,7 @@ class ScreenCaptureService : Service() {
         val width = resolution.width
         val height = resolution.height
 
-        // PixelFormat.RGBA_8888 with maxImages = 2 for minimal buffer latency
+        // PixelFormat.RGBA_8888 with maxImages = 2 for minimal frame latency
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
 
@@ -302,7 +299,7 @@ class ScreenCaptureService : Service() {
         }, handler)
 
         virtualDisplay = projection.createVirtualDisplay(
-            "DeXLink_Display_$displayId",
+            "DeXLink_Local_Display_$displayId",
             width,
             height,
             targetDpi,
@@ -333,12 +330,16 @@ class ScreenCaptureService : Service() {
             null
         } ?: return
 
-        val socket = webSocket
-        val queueBusy = socket == null || !isSocketOpen.get() || socket.queueSize() > MAX_OKHTTP_QUEUE_BYTES
+        val server = localServer
+        // Skip JPEG encoding completely when no Tesla browser is connected to save S26 Ultra CPU/battery
+        if (server == null || !server.hasActiveViewers()) {
+            image.close()
+            return
+        }
 
-        // DROP-FRAME GATE: If previous encode/WebSocket dispatch is still running or socket queue has backlog,
-        // drop immediately to keep 60 FPS fluid and prevent thermal throttling on S26 Ultra.
-        if (queueBusy || !isSending.compareAndSet(false, true)) {
+        // ZERO-QUEUE DROP-FRAME GATE:
+        // If previous encode/WebSocket push is still in flight, discard immediately for true 60 FPS latency
+        if (!isSending.compareAndSet(false, true)) {
             image.close()
             droppedFramesTotal.incrementAndGet()
             return
@@ -349,7 +350,6 @@ class ScreenCaptureService : Service() {
         } catch (_: Throwable) {
             null
         } finally {
-            // Release ImageReader buffer immediately so compositor never stalls
             image.close()
         }
 
@@ -359,37 +359,29 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        // Compress to JPEG and dispatch binary frame on Dispatchers.Default
         serviceScope.launch(Dispatchers.Default) {
             try {
-                val activeSocket = webSocket
-                if (!isRunning.get() || activeSocket == null || !isSocketOpen.get()) {
-                    droppedFramesTotal.incrementAndGet()
+                if (!isRunning.get() || !server.hasActiveViewers()) {
                     return@launch
                 }
 
                 jpegOutStream.reset()
                 val quality = jpegQuality.get().coerceIn(60, 90)
-                val compressed = frameBitmap.compress(
-                    Bitmap.CompressFormat.JPEG,
-                    quality,
-                    jpegOutStream
-                )
-
-                if (!compressed) {
+                val ok = frameBitmap.compress(Bitmap.CompressFormat.JPEG, quality, jpegOutStream)
+                if (!ok) {
                     droppedFramesTotal.incrementAndGet()
                     return@launch
                 }
 
                 val jpegBytes = jpegOutStream.toByteArray()
-                val payload = jpegBytes.toByteString(0, jpegBytes.size)
-                val accepted = activeSocket.send(payload)
-                if (accepted) {
+                val result = server.broadcastFrame(jpegBytes)
+                if (result.sentCount > 0) {
                     sentFramesTotal.incrementAndGet()
                     sentFramesWindow.incrementAndGet()
-                    sentBytesWindow.addAndGet(jpegBytes.size.toLong())
-                } else {
-                    droppedFramesTotal.incrementAndGet()
+                    sentBytesWindow.addAndGet(result.bytesDispatched)
+                }
+                if (result.droppedCount > 0) {
+                    droppedFramesTotal.addAndGet(result.droppedCount.toLong())
                 }
             } catch (_: Throwable) {
                 droppedFramesTotal.incrementAndGet()
@@ -399,10 +391,6 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /**
-     * Converts RGBA_8888 ImageReader plane into an exact-dimension Bitmap,
-     * properly stripping GPU rowStride padding and reusing buffers to avoid GC pauses.
-     */
     private fun extractBitmapFromImage(image: Image, width: Int, height: Int): Bitmap {
         val plane = image.planes[0]
         val buffer = plane.buffer
@@ -439,152 +427,6 @@ class ScreenCaptureService : Service() {
         return exactBmp
     }
 
-    private fun buildSenderSocketUrl(): String {
-        val sanitized = activeWssUrl.trim().trimEnd('/')
-        val baseUri = Uri.parse(sanitized)
-        return baseUri.buildUpon()
-            .appendQueryParameter("role", "sender")
-            .appendQueryParameter("room", activeRoomPin)
-            .build()
-            .toString()
-    }
-
-    private fun connectWebSocket() {
-        if (!isRunning.get()) return
-
-        reconnectJob?.cancel()
-        pingJob?.cancel()
-        webSocket?.cancel()
-        webSocket = null
-        isSocketOpen.set(false)
-
-        val wsUrl = buildSenderSocketUrl()
-        val request = Request.Builder().url(wsUrl).build()
-
-        webSocket = okHttpClient.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(ws: WebSocket, response: Response) {
-                    if (!isRunning.get()) {
-                        ws.close(1000, "Stopped")
-                        return
-                    }
-                    reconnectAttempt = 0
-                    isSocketOpen.set(true)
-                    _telemetry.update {
-                        it.copy(
-                            state = ConnectionState.STREAMING,
-                            errorMessage = null
-                        )
-                    }
-                    sendSenderMetadata()
-                    startPingLoop()
-                }
-
-                override fun onMessage(ws: WebSocket, text: String) {
-                    handleControlMessage(text)
-                }
-
-                override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                    isSocketOpen.set(false)
-                    ws.close(1000, null)
-                }
-
-                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                    isSocketOpen.set(false)
-                    if (isRunning.get()) {
-                        if (code == 4001) {
-                            _telemetry.update {
-                                it.copy(
-                                    state = ConnectionState.ERROR,
-                                    errorMessage = "PIN rejeitado pelo servidor Relay."
-                                )
-                            }
-                            stopStreamingAndSelf()
-                        } else {
-                            scheduleReconnect()
-                        }
-                    }
-                }
-
-                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                    isSocketOpen.set(false)
-                    if (isRunning.get()) {
-                        _telemetry.update {
-                            it.copy(
-                                state = ConnectionState.RECONNECTING,
-                                errorMessage = t.localizedMessage
-                            )
-                        }
-                        scheduleReconnect()
-                    }
-                }
-            }
-        )
-    }
-
-    private fun handleControlMessage(rawJson: String) {
-        try {
-            val json = JSONObject(rawJson)
-            when (json.optString("type")) {
-                "pong" -> {
-                    val sentTs = json.optLong("ts", -1L)
-                    if (sentTs > 0L) {
-                        val rtt = (SystemClock.elapsedRealtime() - sentTs).coerceAtLeast(1L).toInt()
-                        _telemetry.update { it.copy(latencyMs = rtt) }
-                    }
-                }
-                "room_status" -> {
-                    val viewers = json.optInt("viewerCount", 0)
-                    _telemetry.update { it.copy(viewerCount = viewers) }
-                }
-            }
-        } catch (_: Throwable) {
-            // Ignore malformed control payload
-        }
-    }
-
-    private fun sendSenderMetadata() {
-        val socket = webSocket ?: return
-        if (!isSocketOpen.get()) return
-        val payload = JSONObject()
-            .put("type", "sender_meta")
-            .put("width", activeResolution.width)
-            .put("height", activeResolution.height)
-            .put("quality", jpegQuality.get())
-            .toString()
-        socket.send(payload)
-    }
-
-    private fun startPingLoop() {
-        pingJob?.cancel()
-        pingJob = serviceScope.launch {
-            while (isActive && isRunning.get() && isSocketOpen.get()) {
-                val pingMsg = JSONObject()
-                    .put("type", "ping")
-                    .put("ts", SystemClock.elapsedRealtime())
-                    .toString()
-                webSocket?.send(pingMsg)
-                delay(2000L)
-            }
-        }
-    }
-
-    private fun scheduleReconnect() {
-        if (!isRunning.get()) return
-        pingJob?.cancel()
-        reconnectJob?.cancel()
-        _telemetry.update { it.copy(state = ConnectionState.RECONNECTING) }
-        val delayMs = (1000L * (1 shl reconnectAttempt.coerceAtMost(3))).coerceAtMost(5000L)
-        reconnectAttempt += 1
-        reconnectJob = serviceScope.launch {
-            delay(delayMs)
-            if (isRunning.get()) {
-                connectWebSocket()
-            }
-        }
-    }
-
     private fun startTelemetryLoop() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
@@ -592,25 +434,25 @@ class ScreenCaptureService : Service() {
                 delay(1000L)
                 val fps = sentFramesWindow.getAndSet(0)
                 val bytesPerSec = sentBytesWindow.getAndSet(0L)
-                val kbps = (bytesPerSec / 1024L).toInt()
+                val mbPerSec = bytesPerSec / (1024f * 1024f)
                 val sent = sentFramesTotal.get()
                 val dropped = droppedFramesTotal.get()
 
                 _telemetry.update { current ->
                     current.copy(
                         fps = fps,
-                        bitrateKbps = kbps,
+                        throughputMBps = mbPerSec,
                         sentFrames = sent,
                         droppedFrames = dropped
                     )
                 }
 
-                val currentState = _telemetry.value
-                val statusText = when (currentState.state) {
-                    ConnectionState.STREAMING ->
-                        "${activeResolution.shortLabel} · $fps FPS · ${currentState.viewerCount} Tesla · ${kbps} KB/s"
-                    ConnectionState.RECONNECTING -> "A reconectar ao servidor Relay…"
-                    else -> "A aguardar ligação…"
+                val viewers = _telemetry.value.viewerCount
+                val mbFormatted = String.format(Locale.US, "%.1f", mbPerSec)
+                val statusText = if (viewers > 0) {
+                    "${activeResolution.shortLabel} · $fps FPS · $mbFormatted MB/s · $viewers Tesla"
+                } else {
+                    "Servidor ativo (:8080) · A aguardar browser do Tesla"
                 }
                 updateNotification(statusText)
             }
@@ -619,20 +461,16 @@ class ScreenCaptureService : Service() {
 
     private fun stopStreamingAndSelf() {
         isRunning.set(false)
-        isSocketOpen.set(false)
         telemetryJob?.cancel()
-        pingJob?.cancel()
-        reconnectJob?.cancel()
-
-        webSocket?.close(1000, "User stopped streaming")
-        webSocket = null
 
         releaseCaptureResources()
+        localServer?.stop()
+        localServer = null
 
         _telemetry.update { prev ->
             StreamTelemetry(
-                state = if (prev.state == ConnectionState.ERROR) ConnectionState.ERROR else ConnectionState.IDLE,
-                errorMessage = if (prev.state == ConnectionState.ERROR) prev.errorMessage else null,
+                state = if (prev.state == ServerState.ERROR) ServerState.ERROR else ServerState.IDLE,
+                errorMessage = if (prev.state == ServerState.ERROR) prev.errorMessage else null,
                 activeResolution = activeResolution,
                 activeQuality = jpegQuality.get()
             )
@@ -728,11 +566,9 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         isRunning.set(false)
         telemetryJob?.cancel()
-        pingJob?.cancel()
-        reconnectJob?.cancel()
-        webSocket?.cancel()
-        webSocket = null
         releaseCaptureResources()
+        localServer?.stop()
+        localServer = null
         serviceScope.cancel()
         super.onDestroy()
     }

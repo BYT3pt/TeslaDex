@@ -26,38 +26,50 @@ data class DisplayOption(
     val isDexCandidate: Boolean
 )
 
-enum class ConnectionState {
+data class HotspotNetworkInfo(
+    val ipv4Address: String? = null,
+    val interfaceName: String? = null,
+    val isHotspotInterface: Boolean = false
+) {
+    val httpUrl: String?
+        get() = ipv4Address?.let { "http://$it:8080" }
+
+    val httpsNipIoUrl: String?
+        get() = ipv4Address?.let { ip ->
+            val dashed = ip.replace('.', '-')
+            "https://$dashed.nip.io:8443"
+        }
+}
+
+enum class ServerState {
     IDLE,
-    CONNECTING,
-    STREAMING,
-    RECONNECTING,
+    STARTING,
+    RUNNING,
     ERROR
 }
 
 data class StreamTelemetry(
-    val state: ConnectionState = ConnectionState.IDLE,
+    val state: ServerState = ServerState.IDLE,
     val fps: Int = 0,
     val droppedFrames: Long = 0L,
     val sentFrames: Long = 0L,
-    val bitrateKbps: Int = 0,
-    val latencyMs: Int? = null,
+    val throughputMBps: Float = 0f,
     val viewerCount: Int = 0,
+    val httpPort: Int = 8080,
+    val httpsPort: Int? = null,
     val activeDisplayId: Int? = null,
     val activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K,
-    val activeQuality: Int = 80,
+    val activeQuality: Int = 75,
     val errorMessage: String? = null
 ) {
     val isActive: Boolean
-        get() = state == ConnectionState.CONNECTING ||
-            state == ConnectionState.STREAMING ||
-            state == ConnectionState.RECONNECTING
+        get() = state == ServerState.STARTING || state == ServerState.RUNNING
 }
 
 data class StreamSettings(
-    val wssUrl: String = "wss://meu-dex.onrender.com",
-    val roomPin: String = "1234",
+    val roomPin: String = "",
     val resolution: ResolutionPreset = ResolutionPreset.QHD_2K,
-    val jpegQuality: Int = 80,
+    val jpegQuality: Int = 75,
     val selectedDisplayId: Int = -1,
     val allowPrimaryForTest: Boolean = false
 )
