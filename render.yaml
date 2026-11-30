@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: dexlink-relay
+    runtime: node
+    rootDir: relay-server
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MAX_BACKPRESSURE_BYTES
+        value: "0"

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <title>DeXLink · Monitor Tesla</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Full-viewport 2K 60fps Canvas (Zero <video> tags for Tesla browser compatibility in Drive) -->
+  <canvas id="dexCanvas" aria-label="Ecrã Samsung DeX em direto"></canvas>
+
+  <!-- Standby state shown after PIN connect while waiting for S26 Ultra stream -->
+  <div id="waitingOverlay" class="waiting-overlay hidden" role="status" aria-live="polite">
+    <div class="waiting-pulse"></div>
+    <p class="waiting-title">Ligado à Sala <span id="waitingRoomPin">----</span></p>
+    <p id="waitingSubtext" class="waiting-sub">A aguardar sinal 2K do Samsung DeX no Galaxy S26 Ultra…</p>
+  </div>
+
+  <!-- Clean PIN entry screen -->
+  <main id="connectOverlay" class="connect-overlay">
+    <section class="connect-card" aria-labelledby="connectTitle">
+      <div class="brand-row">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-label">DEXLINK · ZERO-VIDEO CANVAS</span>
+      </div>
+      <h1 id="connectTitle" class="connect-title">Monitor Samsung DeX</h1>
+      <p class="connect-desc">Introduza o PIN da sala configurada na app do Galaxy S26 Ultra.</p>
+
+      <form id="connectForm" class="connect-form" autocomplete="off">
+        <label for="roomPinInput" class="sr-only">PIN da Sala</label>
+        <input
+          id="roomPinInput"
+          name="roomPin"
+          type="tel"
+          inputmode="numeric"
+          pattern="[0-9]{4,8}"
+          minlength="4"
+          maxlength="8"
+          placeholder="1234"
+          required
+          autofocus
+        />
+        <p id="connectError" class="connect-error hidden" role="alert"></p>
+
+        <button id="connectButton" type="submit" class="btn-primary">
+          Conectar Monitor
+        </button>
+      </form>
+
+      <div class="quick-tools">
+        <button id="preFullscreenBtn" type="button" class="btn-ghost">
+          Ecrã Inteiro
+        </button>
+        <button id="preWakeLockBtn" type="button" class="btn-ghost">
+          Manter Ecrã Ativo
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Discrete top-right HUD (auto-hides after 5s of no interaction) -->
+  <aside id="hud" class="hud hidden" aria-label="Telemetria de transmissão">
+    <div class="hud-metrics">
+      <span id="hudStatusDot" class="status-dot status-wait" aria-hidden="true"></span>
+      <span id="hudStatusText" class="hud-state">A LIGAR</span>
+      <span class="hud-sep">|</span>
+      <span id="hudFps" class="hud-mono">0 FPS</span>
+      <span class="hud-sep">|</span>
+      <span id="hudLatency" class="hud-mono">-- ms</span>
+      <span id="hudResWrap" class="hud-res-wrap hidden">
+        <span class="hud-sep">|</span>
+        <span id="hudResolution" class="hud-mono">--</span>
+      </span>
+    </div>
+    <div class="hud-actions">
+      <button id="hudFullscreenBtn" type="button" class="hud-btn" title="Alternar ecrã inteiro">
+        Fullscreen
+      </button>
+      <button id="hudWakeLockBtn" type="button" class="hud-btn" title="Manter ecrã ativo (WakeLock)">
+        WakeLock
+      </button>
+      <button id="hudDisconnectBtn" type="button" class="hud-btn hud-btn-danger" title="Desconectar monitor">
+        Sair
+      </button>
+    </div>
+  </aside>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
