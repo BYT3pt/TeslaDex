@@ -15,19 +15,12 @@ import com.example.model.StreamTelemetry
 import com.example.service.ScreenCaptureService
 import com.example.shizuku.ShizukuDisplayManager
 import com.example.shizuku.ShizukuStatus
-import com.example.webrtc.TurnIceConfigResolver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-
-data class TurnTestState(
-    val isTesting: Boolean = false,
-    val feedback: String? = null,
-    val isError: Boolean = false
-)
 
 data class DexStreamUiState(
     val settings: StreamSettings = StreamSettings(),
@@ -37,7 +30,6 @@ data class DexStreamUiState(
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_RUNNING,
     val isPreparingVirtualDisplay: Boolean = false,
-    val turnTest: TurnTestState = TurnTestState(),
     val validationError: String? = null
 ) {
     val isPinValid: Boolean
@@ -63,7 +55,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
     private val displayMonitor = DisplayMonitor(application)
     private val transientError = MutableStateFlow<String?>(null)
     private val preparingVirtualDisplay = MutableStateFlow(false)
-    private val turnTestState = MutableStateFlow(TurnTestState())
 
     init {
         displayMonitor.start()
@@ -81,10 +72,9 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         combine(
             ShizukuDisplayManager.status,
             preparingVirtualDisplay,
-            transientError,
-            turnTestState
-        ) { shizukuStatus, isPreparing, error, turnTest ->
-            AuxUiData(shizukuStatus, isPreparing, error, turnTest)
+            transientError
+        ) { shizukuStatus, isPreparing, error ->
+            AuxUiData(shizukuStatus, isPreparing, error)
         }
     ) { (settings, displays, telemetry), aux ->
         val secondaryDisplays = displays.filter { it.isDexCandidate }
@@ -106,7 +96,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
             telemetry = telemetry,
             shizukuStatus = aux.shizukuStatus,
             isPreparingVirtualDisplay = aux.isPreparing,
-            turnTest = aux.turnTest,
             validationError = aux.error ?: telemetry.errorMessage
         )
     }.stateIn(
@@ -118,8 +107,7 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
     private data class AuxUiData(
         val shizukuStatus: ShizukuStatus,
         val isPreparing: Boolean,
-        val error: String?,
-        val turnTest: TurnTestState
+        val error: String?
     )
 
     fun updateRoomPin(pin: String) {
@@ -152,61 +140,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
             settingsRepository.saveAllowPrimaryForTest(allowed)
             if (!allowed && uiState.value.settings.selectedDisplayId == Display.DEFAULT_DISPLAY) {
                 settingsRepository.saveSelectedDisplayId(-1)
-            }
-        }
-    }
-
-    fun updateMeteredApiUrl(url: String) {
-        turnTestState.value = TurnTestState()
-        viewModelScope.launch {
-            settingsRepository.saveMeteredApiUrl(url)
-        }
-    }
-
-    fun updateManualTurnUrl(url: String) {
-        turnTestState.value = TurnTestState()
-        viewModelScope.launch {
-            settingsRepository.saveManualTurnUrl(url)
-        }
-    }
-
-    fun updateManualTurnUsername(username: String) {
-        turnTestState.value = TurnTestState()
-        viewModelScope.launch {
-            settingsRepository.saveManualTurnUsername(username)
-        }
-    }
-
-    fun updateManualTurnPassword(password: String) {
-        turnTestState.value = TurnTestState()
-        viewModelScope.launch {
-            settingsRepository.saveManualTurnPassword(password)
-        }
-    }
-
-    fun testTurnCredentials() {
-        if (turnTestState.value.isTesting) return
-        val currentSettings = uiState.value.settings
-        turnTestState.value = TurnTestState(isTesting = true)
-
-        viewModelScope.launch {
-            val resolved = TurnIceConfigResolver.resolve(currentSettings)
-            turnTestState.value = when {
-                !resolved.warningMessage.isNullOrBlank() -> TurnTestState(
-                    isTesting = false,
-                    feedback = resolved.warningMessage,
-                    isError = true
-                )
-                resolved.turnCount > 0 -> TurnTestState(
-                    isTesting = false,
-                    feedback = "OK: ${resolved.turnCount} servidor(es) TURN + 3 STUN prontos para sincronizar com o Tesla.",
-                    isError = false
-                )
-                else -> TurnTestState(
-                    isTesting = false,
-                    feedback = "Apenas 3 servidores STUN ativos (sem TURN). Para Hotspot CGNAT, cole a URL API da Metered.ca ou configure TURN manual.",
-                    isError = true
-                )
             }
         }
     }

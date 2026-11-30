@@ -94,11 +94,6 @@ fun DexStreamScreen(
     onAllowPrimaryToggle: (Boolean) -> Unit,
     onRefreshDisplays: () -> Unit,
     onShizukuBadgeClick: () -> Unit,
-    onMeteredApiUrlChange: (String) -> Unit,
-    onManualTurnUrlChange: (String) -> Unit,
-    onManualTurnUsernameChange: (String) -> Unit,
-    onManualTurnPasswordChange: (String) -> Unit,
-    onTestTurnClick: () -> Unit,
     onOpenTouchpad: () -> Unit,
     onStartStreaming: () -> Unit,
     onStopStreaming: () -> Unit
@@ -150,9 +145,7 @@ fun DexStreamScreen(
 
                 item(key = "ice_candidates_diag") {
                     IceCandidatesDiagnosticStrip(
-                        counts = uiState.telemetry.iceCandidates,
-                        turnServerCount = uiState.telemetry.turnServerCount,
-                        hasTurnConfigured = uiState.settings.hasTurnConfigured
+                        counts = uiState.telemetry.iceCandidates
                     )
                 }
 
@@ -170,21 +163,6 @@ fun DexStreamScreen(
                         signalingState = uiState.telemetry.state,
                         enabled = controlsEnabled,
                         onRoomPinChange = onRoomPinChange
-                    )
-                }
-
-                item(key = "turn_server_config") {
-                    TurnServerConfigCard(
-                        settings = uiState.settings,
-                        isTestingTurn = uiState.turnTest.isTesting,
-                        turnTestFeedback = uiState.turnTest.feedback,
-                        turnTestIsError = uiState.turnTest.isError,
-                        enabled = controlsEnabled,
-                        onMeteredApiUrlChange = onMeteredApiUrlChange,
-                        onManualTurnUrlChange = onManualTurnUrlChange,
-                        onManualTurnUsernameChange = onManualTurnUsernameChange,
-                        onManualTurnPasswordChange = onManualTurnPasswordChange,
-                        onTestTurnClick = onTestTurnClick
                     )
                 }
 
@@ -454,7 +432,7 @@ private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
             value = routeDisplay,
             accent = when {
                 telemetry.iceRouteLabel == "Wi-Fi P2P" -> MaterialTheme.colorScheme.secondary
-                telemetry.iceRouteLabel.startsWith("TURN") -> MaterialTheme.colorScheme.primary
+                telemetry.iceRouteLabel == "STUN P2P" -> MaterialTheme.colorScheme.primary
                 else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
             modifier = Modifier.weight(1.25f)

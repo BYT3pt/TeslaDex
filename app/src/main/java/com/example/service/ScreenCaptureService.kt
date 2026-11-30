@@ -29,7 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Foreground Service (mediaProjection) managing the hardware-accelerated WebRTC P2P + Dynamic TURN
+ * Foreground Service (mediaProjection) managing the hardware-accelerated WebRTC P2P (STUN-only)
  * publisher (DexWebRtcPublisher) and PeerJS signaling session for Samsung DeX -> Tesla Model 3.
  */
 class ScreenCaptureService : Service() {
@@ -43,10 +43,6 @@ class ScreenCaptureService : Service() {
         const val EXTRA_ROOM_PIN = "extra_room_pin"
         const val EXTRA_RESOLUTION = "extra_resolution"
         const val EXTRA_DISPLAY_ID = "extra_display_id"
-        const val EXTRA_METERED_API_URL = "extra_metered_api_url"
-        const val EXTRA_MANUAL_TURN_URL = "extra_manual_turn_url"
-        const val EXTRA_MANUAL_TURN_USER = "extra_manual_turn_user"
-        const val EXTRA_MANUAL_TURN_PASS = "extra_manual_turn_pass"
 
         private const val NOTIFICATION_CHANNEL_ID = "dexlink_webrtc_channel"
         private const val NOTIFICATION_ID = 4201
@@ -67,10 +63,6 @@ class ScreenCaptureService : Service() {
             putExtra(EXTRA_ROOM_PIN, settings.roomPin.trim())
             putExtra(EXTRA_RESOLUTION, settings.resolution.name)
             putExtra(EXTRA_DISPLAY_ID, displayId)
-            putExtra(EXTRA_METERED_API_URL, settings.meteredApiUrl.trim())
-            putExtra(EXTRA_MANUAL_TURN_URL, settings.manualTurnUrl.trim())
-            putExtra(EXTRA_MANUAL_TURN_USER, settings.manualTurnUsername.trim())
-            putExtra(EXTRA_MANUAL_TURN_PASS, settings.manualTurnPassword.trim())
         }
 
         fun createStopIntent(context: Context): Intent =
@@ -108,11 +100,7 @@ class ScreenCaptureService : Service() {
         val streamSettings = StreamSettings(
             roomPin = roomPin,
             resolution = resolution,
-            selectedDisplayId = displayId,
-            meteredApiUrl = intent.getStringExtra(EXTRA_METERED_API_URL).orEmpty().trim(),
-            manualTurnUrl = intent.getStringExtra(EXTRA_MANUAL_TURN_URL).orEmpty().trim(),
-            manualTurnUsername = intent.getStringExtra(EXTRA_MANUAL_TURN_USER).orEmpty().trim(),
-            manualTurnPassword = intent.getStringExtra(EXTRA_MANUAL_TURN_PASS).orEmpty().trim()
+            selectedDisplayId = displayId
         )
 
         if (resultData == null) {
@@ -131,7 +119,7 @@ class ScreenCaptureService : Service() {
         activePeerId = "dexlink-sender-$roomPin"
 
         createNotificationChannel()
-        val initialNotification = buildNotification("A carregar servidores TURN e PeerJS ($activePeerId)…")
+        val initialNotification = buildNotification("A ligar ao PeerJS ($activePeerId)…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -180,9 +168,6 @@ class ScreenCaptureService : Service() {
                 },
                 onIceCandidatesChanged = { counts ->
                     _telemetry.update { it.copy(iceCandidates = counts) }
-                },
-                onTurnCountResolved = { turnCount ->
-                    _telemetry.update { it.copy(turnServerCount = turnCount) }
                 },
                 onStatsUpdated = { stats ->
                     _telemetry.update { current ->

@@ -160,11 +160,6 @@ class MainActivity : ComponentActivity() {
                         onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
                         onRefreshDisplays = viewModel::refreshDisplays,
                         onShizukuBadgeClick = { viewModel.handleShizukuBadgeClick(this) },
-                        onMeteredApiUrlChange = viewModel::updateMeteredApiUrl,
-                        onManualTurnUrlChange = viewModel::updateManualTurnUrl,
-                        onManualTurnUsernameChange = viewModel::updateManualTurnUsername,
-                        onManualTurnPasswordChange = viewModel::updateManualTurnPassword,
-                        onTestTurnClick = viewModel::testTurnCredentials,
                         onOpenTouchpad = { showTouchpad = true },
                         onStartStreaming = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

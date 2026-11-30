@@ -15,7 +15,17 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun extractCandidateTypes_detectsHostSrflxRelay() {
+  fun freeStunServers_containsOnlyPublicStunWithoutTurn() {
+    val servers = DexWebRtcPublisher.FREE_STUN_SERVERS
+    assertEquals(3, servers.size)
+    assertTrue(servers.all { it.startsWith("stun:") })
+    assertTrue(servers.contains("stun:stun.l.google.com:19302"))
+    assertTrue(servers.contains("stun:stun1.l.google.com:19302"))
+    assertTrue(servers.contains("stun:stun.cloudflare.com:3478"))
+  }
+
+  @Test
+  fun extractCandidateTypes_detectsHostAndSrflx() {
     assertEquals(
       "host",
       DexWebRtcPublisher.extractCandidateType(
@@ -26,12 +36,6 @@ class ExampleUnitTest {
       "srflx",
       DexWebRtcPublisher.extractCandidateType(
         "candidate:2 1 udp 1686052607 203.0.113.5 41234 typ srflx raddr 10.0.0.2 rport 54321"
-      )
-    )
-    assertEquals(
-      "relay",
-      DexWebRtcPublisher.extractCandidateType(
-        "candidate:3 1 tcp 41885439 198.51.100.8 443 typ relay raddr 203.0.113.5 rport 41234"
       )
     )
   }

@@ -3,7 +3,6 @@ package com.example.webrtc
 import android.content.Context
 import android.content.Intent
 import com.example.model.IceCandidateCounts
-import com.example.model.IceServerEntry
 import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
 import com.example.model.StreamSettings
@@ -49,15 +48,16 @@ data class WebRtcStatsSnapshot(
 )
 
 /**
- * Hardware-accelerated Android WebRTC P2P + Dynamic TURN publisher running strictly inside
- * ScreenCaptureService (ForegroundService) so UI changes (Touchpad / rotation) never drop the link.
+ * Hardware-accelerated Android WebRTC P2P publisher (free public STUN only, zero accounts)
+ * running strictly inside ScreenCaptureService (ForegroundService) so UI changes
+ * (Touchpad / rotation) never drop the link.
  *
  * Self-Healing Auto-Reconnect:
  * - PeerJS WebSocket maintains a 10s ping + HEARTBEAT keep-alive on the exact same PIN.
  * - On `ICE: DISCONNECTED`, waits a short 2.5s self-heal window, then triggers `restartIce()`
  *   with an in-place ICE-restart SDP Offer (`IceRestart = true`).
- * - On `ICE: FAILED` (or if `restartIce()` does not recover), refreshes TURN credentials,
- *   ensures PeerJS signaling is alive, and re-offers automatically without changing the PIN.
+ * - On `ICE: FAILED` (or if `restartIce()` does not recover), ensures PeerJS signaling is alive
+ *   and resets the media PeerConnection automatically without changing the PIN.
  */
 class DexWebRtcPublisher(
     private val context: Context,
@@ -69,12 +69,17 @@ class DexWebRtcPublisher(
     private val onStateChanged: (PeerSignalingState, String?, String?) -> Unit,
     private val onIceStateChanged: (String) -> Unit,
     private val onIceCandidatesChanged: (IceCandidateCounts) -> Unit,
-    private val onTurnCountResolved: (Int) -> Unit,
     private val onStatsUpdated: (WebRtcStatsSnapshot) -> Unit,
     private val onProjectionStopped: () -> Unit
 ) : PeerJsSignalingClient.Listener {
 
     companion object {
+        internal val FREE_STUN_SERVERS: List<String> = listOf(
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+            "stun:stun.cloudflare.com:3478"
+        )
+
         private val factoryInitialized = AtomicBoolean(false)
         private const val ICE_DISCONNECT_RESTART_DELAY_MS = 2_500L
         private const val ICE_RESTART_TIMEOUT_MS = 6_000L
@@ -113,12 +118,6 @@ class DexWebRtcPublisher(
 
     private var signalingClient: PeerJsSignalingClient? = null
 
-    // Resolved ICE servers (STUN + dynamic Metered/Manual TURN) shared with Tesla via sender-config
-    @Volatile
-    private var resolvedIceEntries: List<IceServerEntry> = TurnIceConfigResolver.DEFAULT_STUN_ENTRIES
-    @Volatile
-    private var resolvedTurnCount: Int = 0
-
     // Control DataConnection state (PeerJS peer.connect)
     private val dataIceLock = Any()
     @Volatile
@@ -150,10 +149,9 @@ class DexWebRtcPublisher(
     private val seenRemoteCandidateKeys = Collections.synchronizedSet(HashSet<String>())
     private val offeredSessionIds = Collections.synchronizedSet(HashSet<String>())
 
-    // Live generated ICE candidate counters for diagnostics
+    // Live generated ICE candidate counters for P2P diagnostics
     private val hostCount = AtomicInteger(0)
     private val srflxCount = AtomicInteger(0)
-    private val relayCount = AtomicInteger(0)
 
     private var statsJob: Job? = null
     private var iceRecoveryJob: Job? = null
@@ -209,20 +207,9 @@ class DexWebRtcPublisher(
 
         onStateChanged(PeerSignalingState.REGISTERING, "new", null)
 
-        scope.launch {
-            val resolved = TurnIceConfigResolver.resolve(settings)
-            if (isDisposed.get()) return@launch
-            resolvedIceEntries = resolved.entries
-            resolvedTurnCount = resolved.turnCount
-            onTurnCountResolved(resolved.turnCount)
-            if (!resolved.warningMessage.isNullOrBlank()) {
-                onStateChanged(PeerSignalingState.REGISTERING, "new", resolved.warningMessage)
-            }
-
-            val signaling = PeerJsSignalingClient(peerId = peerId, listener = this@DexWebRtcPublisher)
-            signalingClient = signaling
-            signaling.connect()
-        }
+        val signaling = PeerJsSignalingClient(peerId = peerId, listener = this)
+        signalingClient = signaling
+        signaling.connect()
     }
 
     override fun onRegistered(peerId: String) {
@@ -242,7 +229,7 @@ class DexWebRtcPublisher(
     override fun onIncomingMediaOffer(viewerPeerId: String, connectionId: String, sdp: String) {
         if (isDisposed.get()) return
         scope.launch {
-            handleViewerReady(viewerPeerId, sessionId = connectionId.ifBlank { "legacy-$viewerPeerId" })
+            initiateMediaOffer(viewerPeerId, sessionId = connectionId.ifBlank { "legacy-$viewerPeerId" })
         }
     }
 
@@ -315,11 +302,6 @@ class DexWebRtcPublisher(
         when (type) {
             "viewer-ready" -> {
                 scope.launch {
-                    handleViewerReady(resolvedViewerId, sessionId)
-                }
-            }
-            "viewer-config-ack" -> {
-                scope.launch {
                     initiateMediaOffer(resolvedViewerId, sessionId)
                 }
             }
@@ -341,30 +323,6 @@ class DexWebRtcPublisher(
         }
     }
 
-    private suspend fun handleViewerReady(viewerPeerId: String, sessionId: String) {
-        if (isDisposed.get()) return
-
-        if (settings.meteredApiUrl.isNotBlank()) {
-            val refreshed = TurnIceConfigResolver.resolve(settings)
-            if (!isDisposed.get() && refreshed.entries.isNotEmpty()) {
-                resolvedIceEntries = refreshed.entries
-                resolvedTurnCount = refreshed.turnCount
-                onTurnCountResolved(refreshed.turnCount)
-            }
-        }
-
-        val configMsg = JSONObject()
-            .put("type", "sender-config")
-            .put("sessionId", sessionId)
-            .put("turnCount", resolvedTurnCount)
-            .put("width", resolution.width)
-            .put("height", resolution.height)
-            .put("fps", resolution.targetFps)
-            .put("iceServers", TurnIceConfigResolver.toBrowserJsonArray(resolvedIceEntries))
-
-        sendSignalToViewer(viewerPeerId, configMsg)
-    }
-
     private fun sendSignalToViewer(viewerPeerId: String, signal: JSONObject) {
         if (isDisposed.get()) return
         val dc = activeDataChannel
@@ -380,7 +338,9 @@ class DexWebRtcPublisher(
     }
 
     private fun buildRtcConfig(): PeerConnection.RTCConfiguration {
-        val iceServers = TurnIceConfigResolver.toWebRtcIceServers(resolvedIceEntries)
+        val iceServers = FREE_STUN_SERVERS.map { uri ->
+            PeerConnection.IceServer.builder(uri).createIceServer()
+        }
         return PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
@@ -395,14 +355,12 @@ class DexWebRtcPublisher(
         when (extractCandidateType(candidate.sdp)) {
             "host" -> hostCount.incrementAndGet()
             "srflx", "prflx" -> srflxCount.incrementAndGet()
-            "relay" -> relayCount.incrementAndGet()
             else -> return
         }
         onIceCandidatesChanged(
             IceCandidateCounts(
                 host = hostCount.get(),
-                srflx = srflxCount.get(),
-                relay = relayCount.get()
+                srflx = srflxCount.get()
             )
         )
     }
@@ -410,7 +368,6 @@ class DexWebRtcPublisher(
     private fun resetCandidateCounters() {
         hostCount.set(0)
         srflxCount.set(0)
-        relayCount.set(0)
         onIceCandidatesChanged(IceCandidateCounts())
     }
 
@@ -671,12 +628,7 @@ class DexWebRtcPublisher(
                 if (signalingClient?.isConnected() != true) {
                     signalingClient?.forceReconnect()
                 }
-                val relayTip = if (relayCount.get() == 0) {
-                    "Sem candidatos relay (TURN). A aguardar reconexão automática do Tesla…"
-                } else {
-                    null
-                }
-                onStateChanged(PeerSignalingState.WAITING_TESLA, "reconnecting", relayTip)
+                onStateChanged(PeerSignalingState.WAITING_TESLA, "reconnecting", null)
             }
         }
     }
@@ -894,7 +846,6 @@ class DexWebRtcPublisher(
                     val routeLabel = when (candidateTypes[selectedLocalCandidateId]) {
                         "host" -> "Wi-Fi P2P"
                         "srflx", "prflx" -> "STUN P2P"
-                        "relay" -> "TURN Relay"
                         else -> "P2P"
                     }
                     val negotiatedCodec = codecId?.let { codecMimeById[it] } ?: "--"

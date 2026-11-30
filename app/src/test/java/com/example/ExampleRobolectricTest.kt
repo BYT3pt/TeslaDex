@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.shizuku.ShizukuTouchpadInjector
 import com.example.webrtc.DexWebRtcPublisher
-import com.example.webrtc.TurnIceConfigResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,21 +23,13 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `parse metered turn credentials json array`() {
-    val sampleJson = """
-      [
-        { "urls": "stun:stun.relay.metered.ca:80" },
-        { "urls": "turn:global.relay.metered.ca:443?transport=tcp", "username": "u1", "credential": "p1" },
-        { "urls": ["turns:global.relay.metered.ca:443?transport=tcp"], "username": "u2", "credential": "p2" }
-      ]
-    """.trimIndent()
-
-    val parsed = TurnIceConfigResolver.parseIceServerJsonArray(sampleJson)
-    assertEquals(3, parsed.size)
-    assertEquals(2, parsed.count { it.isTurn })
-    assertEquals("u1", parsed[1].username)
-    assertEquals("p1", parsed[1].credential)
-    assertTrue(parsed[2].urls.first().startsWith("turns:"))
+  fun `free stun servers configured without turn`() {
+    val servers = DexWebRtcPublisher.FREE_STUN_SERVERS
+    assertEquals(3, servers.size)
+    assertTrue(servers.all { it.startsWith("stun:") })
+    assertTrue(servers.contains("stun:stun.l.google.com:19302"))
+    assertTrue(servers.contains("stun:stun1.l.google.com:19302"))
+    assertTrue(servers.contains("stun:stun.cloudflare.com:3478"))
   }
 
   @Test
@@ -53,12 +44,6 @@ class ExampleRobolectricTest {
       "srflx",
       DexWebRtcPublisher.extractCandidateType(
         "candidate:2 1 udp 1686052607 203.0.113.5 41234 typ srflx raddr 10.0.0.2 rport 54321"
-      )
-    )
-    assertEquals(
-      "relay",
-      DexWebRtcPublisher.extractCandidateType(
-        "candidate:3 1 tcp 41885439 198.51.100.8 443 typ relay raddr 203.0.113.5 rport 41234"
       )
     )
   }

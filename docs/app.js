@@ -9,8 +9,8 @@
   const DEXLINK_SIGNAL_TYPE = 'dexlink-signal';
   const DEXLINK_SIGNAL_CONN_ID = 'dexlink-sig';
 
-  // Multi-STUN defaults (dynamic TURN synced automatically from Android sender-config)
-  const DEFAULT_STUN_SERVERS = [
+  // Free public STUN servers only (zero accounts, direct WebRTC P2P)
+  const FREE_STUN_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' }
@@ -51,14 +51,12 @@
   let mediaPc = null;
   let activePin = '';
   let activeSessionId = '';
-  let syncedIceServers = DEFAULT_STUN_SERVERS;
-  let configSyncedForSession = false;
   let lastHandledOfferSeq = 0;
   let remoteDescSet = false;
   let pendingIceCandidates = [];
   let seenRemoteCandidates = new Set();
 
-  let localCandidateCounts = { host: 0, srflx: 0, relay: 0 };
+  let localCandidateCounts = { host: 0, srflx: 0 };
   let lastIceState = 'new';
   let lastIceDetail = '';
 
@@ -95,9 +93,9 @@
   }
 
   function formatCandidateSummary() {
-    const { host, srflx, relay } = localCandidateCounts;
-    if (host + srflx + relay === 0) return '';
-    return `H:${host} S:${srflx} R:${relay}`;
+    const { host, srflx } = localCandidateCounts;
+    if (host + srflx === 0) return '';
+    return `H:${host} S:${srflx}`;
   }
 
   function updateIceDiag(iceState, detail) {
@@ -323,7 +321,7 @@
     pendingIceCandidates = [];
     seenRemoteCandidates = new Set();
     lastHandledOfferSeq = 0;
-    localCandidateCounts = { host: 0, srflx: 0, relay: 0 };
+    localCandidateCounts = { host: 0, srflx: 0 };
 
     if (mediaPc) {
       try {
@@ -354,7 +352,6 @@
       dataConn = null;
     }
     closeMediaPeerConnection();
-    configSyncedForSession = false;
   }
 
   function senderPeerId() {
@@ -405,13 +402,14 @@
 
     closeMediaPeerConnection();
     activeSessionId = createSessionId();
-    configSyncedForSession = false;
     lastHandledOfferSeq = 0;
+
+    createMediaPeerConnection(activeSessionId);
 
     const targetId = senderPeerId();
     waitingSubtext.textContent = `A ligar ao Galaxy S26 Ultra (PIN ${activePin})…`;
     setHudState('wait', 'A LIGAR DEX');
-    updateIceDiag('new', 'handshake');
+    updateIceDiag('new', 'STUN P2P');
 
     sendSignalToSender({
       type: 'viewer-ready',
@@ -431,7 +429,7 @@
 
       conn.on('open', () => {
         if (intentionallyDisconnected || dataConn !== conn || hasLiveVideo) return;
-        if (!configSyncedForSession) {
+        if (lastHandledOfferSeq === 0) {
           conn.send({
             type: 'viewer-ready',
             viewerId: peer.id,
@@ -468,7 +466,7 @@
       }
       if (!hasLiveVideo) {
         // Give active ICE checking one extra cycle before forcing a new session
-        if (mediaPc && mediaPc.iceConnectionState === 'checking' && configSyncedForSession) {
+        if (mediaPc && mediaPc.iceConnectionState === 'checking' && lastHandledOfferSeq > 0) {
           scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
           return;
         }
@@ -514,7 +512,6 @@
       if (selectedPair) {
         const localType = locals.get(selectedPair.localCandidateId);
         if (localType === 'host') return 'Wi-Fi P2P';
-        if (localType === 'relay') return 'TURN Relay';
         if (localType === 'srflx' || localType === 'prflx') return 'STUN P2P';
       }
     } catch (_) {
@@ -523,45 +520,21 @@
     return '';
   }
 
-  function handleSenderConfig(msg) {
-    const sessionId = msg.sessionId || activeSessionId;
-    if (sessionId !== activeSessionId) return;
-    if (configSyncedForSession) return;
-    configSyncedForSession = true;
-
-    const incomingServers = Array.isArray(msg.iceServers) && msg.iceServers.length > 0
-      ? msg.iceServers
-      : DEFAULT_STUN_SERVERS;
-    syncedIceServers = incomingServers;
-
-    const turnCount = Number(msg.turnCount || 0);
-    const turnNote = turnCount > 0 ? `${turnCount} TURN` : 'STUN P2P';
-    waitingSubtext.textContent = `Configuração recebida (${turnNote}). A aguardar oferta 2K…`;
-    setHudState('wait', 'A NEGOCIAR');
-
-    createMediaPeerConnection(sessionId, incomingServers, turnNote);
-
-    sendSignalToSender({
-      type: 'viewer-config-ack',
-      viewerId: peer.id,
-      sessionId
-    });
-  }
-
-  function createMediaPeerConnection(sessionId, iceServers, turnNote) {
+  function createMediaPeerConnection(sessionId) {
     closeMediaPeerConnection();
 
     const pc = new RTCPeerConnection({
-      iceServers,
+      iceServers: FREE_STUN_SERVERS,
+      iceTransportPolicy: 'all',
       iceCandidatePoolSize: 4
     });
     mediaPc = pc;
     remoteDescSet = false;
     pendingIceCandidates = [];
     seenRemoteCandidates = new Set();
-    localCandidateCounts = { host: 0, srflx: 0, relay: 0 };
+    localCandidateCounts = { host: 0, srflx: 0 };
 
-    updateIceDiag('new', turnNote);
+    updateIceDiag('new', 'STUN P2P');
 
     pc.ontrack = (event) => {
       if (mediaPc !== pc || intentionallyDisconnected) return;
@@ -582,7 +555,6 @@
       const candType = extractCandidateType(c.candidate);
       if (candType === 'host') localCandidateCounts.host += 1;
       else if (candType === 'srflx' || candType === 'prflx') localCandidateCounts.srflx += 1;
-      else if (candType === 'relay') localCandidateCounts.relay += 1;
       updateIceDiag(pc.iceConnectionState || lastIceState, lastIceDetail);
 
       sendSignalToSender({
@@ -605,17 +577,17 @@
         disconnectGraceTimer = null;
         clearTimeout(retryTimer);
         const route = await detectActiveIceRoute(pc);
-        updateIceDiag(iceState, route || turnNote);
+        updateIceDiag(iceState, route || 'STUN P2P');
         setHudState('live', route ? `EM DIRETO · ${route}` : 'EM DIRETO');
       } else if (iceState === 'checking' || iceState === 'new') {
-        updateIceDiag(iceState, turnNote);
+        updateIceDiag(iceState, 'STUN P2P');
         setHudState('wait', 'ICE CHECKING');
       } else if (iceState === 'failed') {
         clearTimeout(disconnectGraceTimer);
-        updateIceDiag('failed', turnNote);
+        updateIceDiag('failed', 'STUN P2P');
         handleStreamLost(`ICE falhou. A reconectar automaticamente ao PIN ${activePin}…`);
       } else if (iceState === 'disconnected') {
-        updateIceDiag('disconnected', turnNote);
+        updateIceDiag('disconnected', 'STUN P2P');
         setHudState('wait', 'A RECONECTAR');
         clearTimeout(disconnectGraceTimer);
         disconnectGraceTimer = setTimeout(() => {
@@ -625,7 +597,7 @@
         }, RECONNECT_INTERVAL_MS);
       } else if (iceState === 'closed') {
         clearTimeout(disconnectGraceTimer);
-        updateIceDiag('closed', turnNote);
+        updateIceDiag('closed', 'STUN P2P');
         handleStreamLost(`Ligação encerrada. A reconectar ao PIN ${activePin}…`);
       }
     };
@@ -641,12 +613,11 @@
 
     const offerSeq = Number(msg.offerSeq || 1);
     const isIceRestart = Boolean(msg.iceRestart);
-    if (!isIceRestart && offerSeq <= lastHandledOfferSeq) return;
-    if (isIceRestart && offerSeq <= lastHandledOfferSeq) return;
+    if (offerSeq <= lastHandledOfferSeq) return;
     lastHandledOfferSeq = offerSeq;
 
     if (!mediaPc) {
-      createMediaPeerConnection(sessionId, syncedIceServers, 'WebRTC');
+      createMediaPeerConnection(sessionId);
     }
     const pc = mediaPc;
     if (!pc) return;
@@ -715,9 +686,6 @@
   function handleIncomingSignal(msg) {
     if (intentionallyDisconnected || !msg || !msg.type) return;
     switch (msg.type) {
-      case 'sender-config':
-        handleSenderConfig(msg);
-        break;
       case 'sdp-offer':
         handleIncomingOffer(msg);
         break;
@@ -777,7 +745,8 @@
       secure: true,
       debug: 0,
       config: {
-        iceServers: DEFAULT_STUN_SERVERS,
+        iceServers: FREE_STUN_SERVERS,
+        iceTransportPolicy: 'all',
         iceCandidatePoolSize: 4
       }
     });
