@@ -3,13 +3,10 @@ package com.example.webrtc
 import android.content.Context
 import android.content.Intent
 import com.example.model.IceCandidateCounts
-import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
+import com.example.model.SignalingState
 import com.example.model.StreamSettings
-import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets
 import java.util.Collections
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
@@ -49,29 +46,23 @@ data class WebRtcStatsSnapshot(
 
 /**
  * Hardware-accelerated Android WebRTC P2P publisher (free public STUN only, zero accounts)
- * running strictly inside ScreenCaptureService (ForegroundService) so UI changes
- * (Touchpad / rotation) never drop the link.
+ * using unified MQTT over WebSocket (`wss://broker.emqx.io:8084/mqtt`) signaling.
  *
- * Self-Healing Auto-Reconnect:
- * - PeerJS WebSocket maintains a 10s ping + HEARTBEAT keep-alive on the exact same PIN.
- * - On `ICE: DISCONNECTED`, waits a short 2.5s self-heal window, then triggers `restartIce()`
- *   with an in-place ICE-restart SDP Offer (`IceRestart = true`).
- * - On `ICE: FAILED` (or if `restartIce()` does not recover), ensures PeerJS signaling is alive
- *   and resets the media PeerConnection automatically without changing the PIN.
+ * Runs strictly inside `ScreenCaptureService` (`ForegroundService`) so UI transitions
+ * (Touchpad mode / screen rotation) never drop the stream or signaling socket.
  */
 class DexWebRtcPublisher(
     private val context: Context,
-    private val peerId: String,
     private val settings: StreamSettings,
     private val displayId: Int,
     private val projectionResultCode: Int,
     private val projectionResultData: Intent,
-    private val onStateChanged: (PeerSignalingState, String?, String?) -> Unit,
+    private val onStateChanged: (SignalingState, String?, String?) -> Unit,
     private val onIceStateChanged: (String) -> Unit,
     private val onIceCandidatesChanged: (IceCandidateCounts) -> Unit,
     private val onStatsUpdated: (WebRtcStatsSnapshot) -> Unit,
     private val onProjectionStopped: () -> Unit
-) : PeerJsSignalingClient.Listener {
+) : MqttSignalingClient.Listener {
 
     companion object {
         internal val FREE_STUN_SERVERS: List<String> = listOf(
@@ -106,6 +97,7 @@ class DexWebRtcPublisher(
     }
 
     private val resolution: ResolutionPreset = settings.resolution
+    private val roomPin: String = settings.roomPin.trim().ifBlank { "1234" }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val isDisposed = AtomicBoolean(false)
 
@@ -116,28 +108,12 @@ class DexWebRtcPublisher(
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
 
-    private var signalingClient: PeerJsSignalingClient? = null
+    private var signalingClient: MqttSignalingClient? = null
 
-    // Control DataConnection state (PeerJS peer.connect)
-    private val dataIceLock = Any()
-    @Volatile
-    private var dataPeerConnection: PeerConnection? = null
-    @Volatile
-    private var activeDataChannel: DataChannel? = null
-    @Volatile
-    private var activeDataViewerId: String? = null
-    @Volatile
-    private var activeDataConnectionId: String? = null
-    @Volatile
-    private var dataRemoteDescSet: Boolean = false
-    private val pendingDataCandidates = CopyOnWriteArrayList<IceCandidate>()
-
-    // Media PeerConnection state (strict pendingIceCandidates queue + offerSeq for ICE restart)
+    // Single media PeerConnection with strict pendingIceCandidates queue
     private val mediaIceLock = Any()
     @Volatile
     private var mediaPeerConnection: PeerConnection? = null
-    @Volatile
-    private var activeMediaViewerId: String? = null
     @Volatile
     private var activeMediaSessionId: String? = null
     @Volatile
@@ -147,7 +123,6 @@ class DexWebRtcPublisher(
     private var lastAnsweredOfferSeq: Int = 0
     private val pendingIceCandidates = mutableListOf<IceCandidate>()
     private val seenRemoteCandidateKeys = Collections.synchronizedSet(HashSet<String>())
-    private val offeredSessionIds = Collections.synchronizedSet(HashSet<String>())
 
     // Live generated ICE candidate counters for P2P diagnostics
     private val hostCount = AtomicInteger(0)
@@ -186,10 +161,10 @@ class DexWebRtcPublisher(
             onProjectionStopped = onProjectionStopped,
             onVisibilityWarning = { warning ->
                 if (!isDisposed.get()) {
-                    val currentState = if (mediaPeerConnection != null && activeMediaViewerId != null) {
-                        PeerSignalingState.CONNECTED
+                    val currentState = if (mediaPeerConnection != null && activeMediaSessionId != null) {
+                        SignalingState.CONNECTED
                     } else {
-                        PeerSignalingState.WAITING_TESLA
+                        SignalingState.WAITING_TESLA
                     }
                     onStateChanged(currentState, null, warning)
                 }
@@ -205,136 +180,74 @@ class DexWebRtcPublisher(
         track.setEnabled(true)
         videoTrack = track
 
-        onStateChanged(PeerSignalingState.REGISTERING, "new", null)
+        onStateChanged(SignalingState.REGISTERING, "new", null)
 
-        val signaling = PeerJsSignalingClient(peerId = peerId, listener = this)
+        val signaling = MqttSignalingClient(roomPin = roomPin, listener = this)
         signalingClient = signaling
         signaling.connect()
     }
 
-    override fun onRegistered(peerId: String) {
+    override fun onMqttConnected(topicPrefix: String) {
         if (isDisposed.get()) return
         if (mediaPeerConnection == null) {
-            onStateChanged(PeerSignalingState.WAITING_TESLA, "waiting", null)
+            onStateChanged(SignalingState.WAITING_TESLA, "waiting", null)
         }
     }
 
-    override fun onIncomingDataOffer(viewerPeerId: String, connectionId: String, sdp: String) {
+    override fun onViewerReady(payload: String) {
         if (isDisposed.get()) return
+        val sessionId = try {
+            JSONObject(payload).optString("sessionId").ifBlank { "session-${System.currentTimeMillis()}" }
+        } catch (_: Throwable) {
+            "session-${System.currentTimeMillis()}"
+        }
+
+        // Ignore duplicate viewer-ready for a session that is already active
+        if (sessionId == activeMediaSessionId && mediaPeerConnection != null) {
+            return
+        }
+
         scope.launch {
-            answerControlDataOffer(viewerPeerId, connectionId, sdp)
+            initiateMediaOffer(sessionId)
         }
     }
 
-    override fun onIncomingMediaOffer(viewerPeerId: String, connectionId: String, sdp: String) {
+    override fun onRemoteAnswer(payload: String) {
         if (isDisposed.get()) return
-        scope.launch {
-            initiateMediaOffer(viewerPeerId, sessionId = connectionId.ifBlank { "legacy-$viewerPeerId" })
-        }
-    }
-
-    override fun onRemoteAnswer(
-        viewerPeerId: String,
-        connectionId: String,
-        payloadType: String,
-        sdp: String
-    ) {
-        if (isDisposed.get()) return
-        if (viewerPeerId == activeMediaViewerId) {
-            handleRemoteSdpAnswer(activeMediaSessionId.orEmpty(), offerSequence.get(), sdp)
-        }
-    }
-
-    override fun onRemoteCandidate(
-        viewerPeerId: String,
-        connectionId: String,
-        payloadType: String,
-        candidate: String,
-        sdpMid: String,
-        sdpMLineIndex: Int
-    ) {
-        if (isDisposed.get()) return
-        val ice = IceCandidate(sdpMid, sdpMLineIndex, candidate)
-
-        val isDataCand = payloadType == "data" ||
-            (connectionId.isNotBlank() && connectionId == activeDataConnectionId)
-
-        if (isDataCand && viewerPeerId == activeDataViewerId) {
-            synchronized(dataIceLock) {
-                val dpc = dataPeerConnection
-                if (dpc != null && dataRemoteDescSet) {
-                    dpc.addIceCandidate(ice)
-                } else {
-                    pendingDataCandidates.add(ice)
-                }
+        try {
+            val json = JSONObject(payload)
+            val sessionId = json.optString("sessionId")
+            val sdp = json.optString("sdp")
+            val ansOfferSeq = json.optInt("offerSeq", offerSequence.get())
+            if (sdp.isNotBlank()) {
+                handleRemoteSdpAnswer(sessionId, ansOfferSeq, sdp)
             }
+        } catch (_: Throwable) {
+            // Ignore malformed JSON answer
         }
     }
 
-    override fun onDexLinkSignal(viewerPeerId: String, signal: JSONObject) {
+    override fun onRemoteIceCandidate(payload: String) {
         if (isDisposed.get()) return
-        handleIncomingSignal(viewerPeerId, signal)
+        try {
+            val json = JSONObject(payload)
+            val sessionId = json.optString("sessionId")
+            val nested = json.optJSONObject("candidate")
+            val candStr = nested?.optString("candidate") ?: json.optString("candidate")
+            if (candStr.isBlank()) return
+            val sdpMid = nested?.optString("sdpMid", "0") ?: json.optString("sdpMid", "0")
+            val sdpMLineIndex = nested?.optInt("sdpMLineIndex", 0) ?: json.optInt("sdpMLineIndex", 0)
+            handleRemoteMediaIceCandidate(sessionId, candStr, sdpMid, sdpMLineIndex)
+        } catch (_: Throwable) {
+            // Ignore malformed ICE candidate
+        }
     }
 
-    override fun onRemotePeerLeft(viewerPeerId: String) {
-        if (isDisposed.get()) return
-        if (viewerPeerId == activeDataViewerId) {
-            closeDataPeerConnection()
-        }
-        if (viewerPeerId == activeMediaViewerId) {
-            closeMediaPeerConnection()
-            onStateChanged(PeerSignalingState.WAITING_TESLA, "closed", null)
-        }
-    }
-
-    override fun onSignalingDisconnected(reason: String?) {
+    override fun onMqttDisconnected(reason: String?) {
         if (isDisposed.get()) return
         if (mediaPeerConnection == null) {
-            onStateChanged(PeerSignalingState.REGISTERING, "disconnected", null)
+            onStateChanged(SignalingState.REGISTERING, "reconnecting", null)
         }
-    }
-
-    private fun handleIncomingSignal(viewerPeerId: String, json: JSONObject) {
-        val type = json.optString("type")
-        val sessionId = json.optString("sessionId").ifBlank { "default" }
-        val resolvedViewerId = json.optString("viewerId").ifBlank { viewerPeerId }
-
-        when (type) {
-            "viewer-ready" -> {
-                scope.launch {
-                    initiateMediaOffer(resolvedViewerId, sessionId)
-                }
-            }
-            "sdp-answer" -> {
-                val sdp = json.optString("sdp")
-                val ansOfferSeq = json.optInt("offerSeq", offerSequence.get())
-                if (sdp.isNotBlank()) {
-                    handleRemoteSdpAnswer(sessionId, ansOfferSeq, sdp)
-                }
-            }
-            "ice-candidate" -> {
-                val candObj = json.optJSONObject("candidate") ?: return
-                val candStr = candObj.optString("candidate")
-                if (candStr.isBlank()) return
-                val sdpMid = candObj.optString("sdpMid", "0")
-                val sdpMLineIndex = candObj.optInt("sdpMLineIndex", 0)
-                handleRemoteMediaIceCandidate(sessionId, candStr, sdpMid, sdpMLineIndex)
-            }
-        }
-    }
-
-    private fun sendSignalToViewer(viewerPeerId: String, signal: JSONObject) {
-        if (isDisposed.get()) return
-        val dc = activeDataChannel
-        if (dc != null && viewerPeerId == activeDataViewerId && dc.state() == DataChannel.State.OPEN) {
-            try {
-                val bytes = signal.toString().toByteArray(StandardCharsets.UTF_8)
-                dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
-            } catch (_: Throwable) {
-                // Mirror over WSS below
-            }
-        }
-        signalingClient?.sendDexLinkSignal(viewerPeerId, signal)
     }
 
     private fun buildRtcConfig(): PeerConnection.RTCConfiguration {
@@ -371,122 +284,13 @@ class DexWebRtcPublisher(
         onIceCandidatesChanged(IceCandidateCounts())
     }
 
-    private fun answerControlDataOffer(viewerPeerId: String, connectionId: String, remoteSdp: String) {
-        closeDataPeerConnection()
-
-        synchronized(dataIceLock) {
-            activeDataViewerId = viewerPeerId
-            activeDataConnectionId = connectionId
-            dataRemoteDescSet = false
-            pendingDataCandidates.clear()
-        }
-
-        val pcFactory = factory ?: return
-        val dpc = pcFactory.createPeerConnection(
-            buildRtcConfig(),
-            object : PeerConnection.Observer {
-                override fun onIceCandidate(candidate: IceCandidate?) {
-                    if (candidate != null && !isDisposed.get()) {
-                        signalingClient?.sendIceCandidate(
-                            dstViewerId = viewerPeerId,
-                            connectionId = connectionId,
-                            payloadType = "data",
-                            candidate = candidate
-                        )
-                    }
-                }
-
-                override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
-                    if (isDisposed.get() || newState == null) return
-                    if (mediaPeerConnection == null) {
-                        onIceStateChanged(newState.name.lowercase())
-                    }
-                }
-
-                override fun onDataChannel(dc: DataChannel?) {
-                    if (dc == null || isDisposed.get()) return
-                    activeDataChannel = dc
-                    dc.registerObserver(
-                        object : DataChannel.Observer {
-                            override fun onBufferedAmountChange(previousAmount: Long) = Unit
-                            override fun onStateChange() = Unit
-
-                            override fun onMessage(buffer: DataChannel.Buffer) {
-                                if (isDisposed.get()) return
-                                try {
-                                    val bytes = ByteArray(buffer.data.remaining())
-                                    buffer.data.get(bytes)
-                                    val text = String(bytes, StandardCharsets.UTF_8)
-                                    val json = JSONObject(text)
-                                    handleIncomingSignal(viewerPeerId, json)
-                                } catch (_: Throwable) {
-                                    // Ignore non-JSON messages
-                                }
-                            }
-                        }
-                    )
-                }
-
-                override fun onSignalingChange(newState: PeerConnection.SignalingState?) = Unit
-                override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
-                override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) = Unit
-                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
-                override fun onAddStream(stream: MediaStream?) = Unit
-                override fun onRemoveStream(stream: MediaStream?) = Unit
-                override fun onRenegotiationNeeded() = Unit
-                override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) = Unit
-            }
-        ) ?: return
-
-        dataPeerConnection = dpc
-
-        val offerDesc = SessionDescription(SessionDescription.Type.OFFER, remoteSdp)
-        dpc.setRemoteDescription(
-            object : SimpleSdpObserver() {
-                override fun onSetSuccess() {
-                    synchronized(dataIceLock) {
-                        dataRemoteDescSet = true
-                        for (ice in pendingDataCandidates) {
-                            dpc.addIceCandidate(ice)
-                        }
-                        pendingDataCandidates.clear()
-                    }
-
-                    dpc.createAnswer(
-                        object : SimpleSdpObserver() {
-                            override fun onCreateSuccess(desc: SessionDescription?) {
-                                if (desc == null || isDisposed.get()) return
-                                dpc.setLocalDescription(
-                                    object : SimpleSdpObserver() {
-                                        override fun onSetSuccess() {
-                                            signalingClient?.sendDataAnswer(
-                                                dstViewerId = viewerPeerId,
-                                                connectionId = connectionId,
-                                                sdp = desc.description
-                                            )
-                                        }
-                                    },
-                                    desc
-                                )
-                            }
-                        },
-                        MediaConstraints()
-                    )
-                }
-            },
-            offerDesc
-        )
-    }
-
-    private fun initiateMediaOffer(viewerPeerId: String, sessionId: String) {
+    private fun initiateMediaOffer(sessionId: String) {
         if (isDisposed.get()) return
-        if (!offeredSessionIds.add(sessionId)) return
 
         closeMediaPeerConnection()
         resetCandidateCounters()
 
         synchronized(mediaIceLock) {
-            activeMediaViewerId = viewerPeerId
             activeMediaSessionId = sessionId
             mediaRemoteDescSet = false
             lastAnsweredOfferSeq = 0
@@ -494,7 +298,7 @@ class DexWebRtcPublisher(
             seenRemoteCandidateKeys.clear()
         }
 
-        onStateChanged(PeerSignalingState.NEGOTIATING, "checking", null)
+        onStateChanged(SignalingState.NEGOTIATING, "checking", null)
 
         val pcFactory = factory ?: return
         val mpc = pcFactory.createPeerConnection(
@@ -502,19 +306,16 @@ class DexWebRtcPublisher(
             object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     if (candidate == null || isDisposed.get()) return
+                    if (activeMediaSessionId != sessionId) return
                     recordLocalCandidateType(candidate)
 
-                    val candSignal = JSONObject()
-                        .put("type", "ice-candidate")
+                    val candPayload = JSONObject()
                         .put("sessionId", sessionId)
-                        .put(
-                            "candidate",
-                            JSONObject()
-                                .put("candidate", candidate.sdp)
-                                .put("sdpMid", candidate.sdpMid ?: "0")
-                                .put("sdpMLineIndex", candidate.sdpMLineIndex)
-                        )
-                    sendSignalToViewer(viewerPeerId, candSignal)
+                        .put("candidate", candidate.sdp)
+                        .put("sdpMid", candidate.sdpMid ?: "0")
+                        .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                        .toString()
+                    signalingClient?.publishIceCandidate(candPayload)
                 }
 
                 override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
@@ -526,36 +327,28 @@ class DexWebRtcPublisher(
                     when (newState) {
                         PeerConnection.IceConnectionState.CHECKING,
                         PeerConnection.IceConnectionState.NEW -> {
-                            onStateChanged(PeerSignalingState.NEGOTIATING, stateName, null)
+                            onStateChanged(SignalingState.NEGOTIATING, stateName, null)
                         }
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
                             iceRecoveryJob?.cancel()
                             iceRecoveryJob = null
-                            onStateChanged(PeerSignalingState.CONNECTED, stateName, null)
+                            onStateChanged(SignalingState.CONNECTED, stateName, null)
                             startStatsPolling()
                         }
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
-                            onStateChanged(PeerSignalingState.NEGOTIATING, stateName, null)
-                            scheduleIceRestartRecovery(
-                                viewerPeerId = viewerPeerId,
-                                sessionId = sessionId,
-                                immediate = false
-                            )
+                            onStateChanged(SignalingState.NEGOTIATING, stateName, null)
+                            scheduleIceRestartRecovery(sessionId = sessionId, immediate = false)
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
-                            onStateChanged(PeerSignalingState.NEGOTIATING, "failed", null)
-                            scheduleIceRestartRecovery(
-                                viewerPeerId = viewerPeerId,
-                                sessionId = sessionId,
-                                immediate = true
-                            )
+                            onStateChanged(SignalingState.NEGOTIATING, "failed", null)
+                            scheduleIceRestartRecovery(sessionId = sessionId, immediate = true)
                         }
                         PeerConnection.IceConnectionState.CLOSED -> {
                             iceRecoveryJob?.cancel()
                             iceRecoveryJob = null
                             closeMediaPeerConnection()
-                            onStateChanged(PeerSignalingState.WAITING_TESLA, stateName, null)
+                            onStateChanged(SignalingState.WAITING_TESLA, stateName, null)
                         }
                     }
                 }
@@ -574,19 +367,15 @@ class DexWebRtcPublisher(
 
         mediaPeerConnection = mpc
         attachVideoTrack(mpc)
-        createAndSendOffer(mpc, viewerPeerId, sessionId, isIceRestart = false)
+        createAndSendOffer(mpc, sessionId, isIceRestart = false)
     }
 
     /**
-     * Automatically triggers `restartIce()` on `DISCONNECTED` or `FAILED`, ensuring the PeerJS
-     * WebSocket is alive on the same PIN. If ICE restart does not recover within 6s, resets the
-     * media PC and keeps the PeerJS session ready for seamless auto-reconnect.
+     * Automatically triggers `restartIce()` on `DISCONNECTED` or `FAILED`, ensuring MQTT WSS
+     * is connected on the exact same PIN. If ICE restart does not recover within 6s, resets the
+     * media PeerConnection and re-publishes retained `online` status for instant viewer recovery.
      */
-    private fun scheduleIceRestartRecovery(
-        viewerPeerId: String,
-        sessionId: String,
-        immediate: Boolean
-    ) {
+    private fun scheduleIceRestartRecovery(sessionId: String, immediate: Boolean) {
         iceRecoveryJob?.cancel()
         iceRecoveryJob = scope.launch {
             if (!immediate) {
@@ -602,22 +391,19 @@ class DexWebRtcPublisher(
                 return@launch
             }
 
-            // Ensure PeerJS signaling socket is alive on the exact same PIN
             if (signalingClient?.isConnected() != true) {
                 signalingClient?.forceReconnect()
                 delay(1200L)
             }
             if (isDisposed.get() || activeMediaSessionId != sessionId) return@launch
 
-            // Trigger in-place WebRTC restartIce() + ICE-restart Offer
             try {
                 pc.restartIce()
             } catch (_: Throwable) {
                 // Fallback handled by IceRestart constraint below
             }
-            createAndSendOffer(pc, viewerPeerId, sessionId, isIceRestart = true)
+            createAndSendOffer(pc, sessionId, isIceRestart = true)
 
-            // If still not recovered after ICE_RESTART_TIMEOUT_MS, recreate session cleanly on same PIN
             delay(ICE_RESTART_TIMEOUT_MS)
             if (isDisposed.get() || activeMediaSessionId != sessionId) return@launch
             val stateAfterRestart = mediaPeerConnection?.iceConnectionState()
@@ -627,15 +413,16 @@ class DexWebRtcPublisher(
                 closeMediaPeerConnection()
                 if (signalingClient?.isConnected() != true) {
                     signalingClient?.forceReconnect()
+                } else {
+                    signalingClient?.publishStatus(online = true)
                 }
-                onStateChanged(PeerSignalingState.WAITING_TESLA, "reconnecting", null)
+                onStateChanged(SignalingState.WAITING_TESLA, "reconnecting", null)
             }
         }
     }
 
     private fun createAndSendOffer(
         mpc: PeerConnection,
-        viewerPeerId: String,
         sessionId: String,
         isIceRestart: Boolean
     ) {
@@ -658,19 +445,19 @@ class DexWebRtcPublisher(
                     mpc.setLocalDescription(
                         object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
-                                val offerSignal = JSONObject()
-                                    .put("type", "sdp-offer")
+                                val offerPayload = JSONObject()
                                     .put("sessionId", sessionId)
                                     .put("offerSeq", seq)
                                     .put("iceRestart", isIceRestart)
                                     .put("sdp", tunedOffer.description)
-                                sendSignalToViewer(viewerPeerId, offerSignal)
+                                    .toString()
+                                signalingClient?.publishOffer(offerPayload)
                             }
 
                             override fun onSetFailure(error: String?) {
                                 if (!isIceRestart) {
                                     onStateChanged(
-                                        PeerSignalingState.WAITING_TESLA,
+                                        SignalingState.WAITING_TESLA,
                                         "failed",
                                         "Falha SDP Local Offer: ${error ?: "desconhecido"}"
                                     )
@@ -684,7 +471,7 @@ class DexWebRtcPublisher(
                 override fun onCreateFailure(error: String?) {
                     if (!isIceRestart) {
                         onStateChanged(
-                            PeerSignalingState.WAITING_TESLA,
+                            SignalingState.WAITING_TESLA,
                             "failed",
                             "Falha ao criar Offer: ${error ?: "desconhecido"}"
                         )
@@ -697,7 +484,7 @@ class DexWebRtcPublisher(
 
     private fun handleRemoteSdpAnswer(sessionId: String, offerSeq: Int, sdp: String) {
         if (isDisposed.get()) return
-        if (sessionId != activeMediaSessionId) return
+        if (sessionId.isNotBlank() && sessionId != activeMediaSessionId) return
         synchronized(mediaIceLock) {
             if (offerSeq <= lastAnsweredOfferSeq) return
             lastAnsweredOfferSeq = offerSeq
@@ -719,7 +506,7 @@ class DexWebRtcPublisher(
 
                 override fun onSetFailure(error: String?) {
                     onStateChanged(
-                        PeerSignalingState.WAITING_TESLA,
+                        SignalingState.WAITING_TESLA,
                         "failed",
                         "Falha SDP Answer: ${error ?: "desconhecido"}"
                     )
@@ -736,7 +523,7 @@ class DexWebRtcPublisher(
         sdpMLineIndex: Int
     ) {
         if (isDisposed.get()) return
-        if (sessionId != activeMediaSessionId) return
+        if (sessionId.isNotBlank() && sessionId != activeMediaSessionId) return
         val dedupKey = "$sessionId|$sdpMid|$sdpMLineIndex|$candidateStr"
         if (!seenRemoteCandidateKeys.add(dedupKey)) return
 
@@ -863,26 +650,6 @@ class DexWebRtcPublisher(
         }
     }
 
-    private fun closeDataPeerConnection() {
-        synchronized(dataIceLock) {
-            dataRemoteDescSet = false
-            pendingDataCandidates.clear()
-            activeDataViewerId = null
-            activeDataConnectionId = null
-        }
-        try {
-            activeDataChannel?.close()
-            activeDataChannel?.dispose()
-            dataPeerConnection?.close()
-            dataPeerConnection?.dispose()
-        } catch (_: Throwable) {
-            // Safe teardown
-        } finally {
-            activeDataChannel = null
-            dataPeerConnection = null
-        }
-    }
-
     private fun closeMediaPeerConnection() {
         iceRecoveryJob?.cancel()
         iceRecoveryJob = null
@@ -893,7 +660,6 @@ class DexWebRtcPublisher(
             lastAnsweredOfferSeq = 0
             pendingIceCandidates.clear()
             seenRemoteCandidateKeys.clear()
-            activeMediaViewerId = null
             activeMediaSessionId = null
         }
         try {
@@ -916,7 +682,6 @@ class DexWebRtcPublisher(
 
     fun stop() {
         if (!isDisposed.compareAndSet(false, true)) return
-        closeDataPeerConnection()
         closeMediaPeerConnection()
         resetCandidateCounters()
 

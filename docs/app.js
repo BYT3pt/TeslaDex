@@ -1,13 +1,12 @@
 'use strict';
 
 (() => {
+  const MQTT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
   const PIN_REGEX = /^[0-9]{4}$/;
   const HUD_HIDE_DELAY_MS = 5000;
   const RECONNECT_INTERVAL_MS = 3000;
-  const HEARTBEAT_INTERVAL_MS = 10000;
+  const MQTT_KEEPALIVE_SEC = 10;
   const STORAGE_PIN_KEY = 'dexlink_webrtc_pin';
-  const DEXLINK_SIGNAL_TYPE = 'dexlink-signal';
-  const DEXLINK_SIGNAL_CONN_ID = 'dexlink-sig';
 
   // Free public STUN servers only (zero accounts, direct WebRTC P2P)
   const FREE_STUN_SERVERS = [
@@ -46,11 +45,12 @@
   const hudWakeLockBtn = document.getElementById('hudWakeLockBtn');
   const hudDisconnectBtn = document.getElementById('hudDisconnectBtn');
 
-  let peer = null;
-  let dataConn = null;
+  let mqttClient = null;
+  let viewerClientId = '';
   let mediaPc = null;
   let activePin = '';
   let activeSessionId = '';
+  let senderStatus = 'unknown';
   let lastHandledOfferSeq = 0;
   let remoteDescSet = false;
   let pendingIceCandidates = [];
@@ -58,13 +58,12 @@
 
   let localCandidateCounts = { host: 0, srflx: 0 };
   let lastIceState = 'new';
-  let lastIceDetail = '';
+  let lastIceDetail = 'STUN P2P';
 
   let intentionallyDisconnected = true;
   let retryTimer = null;
-  let reconnectTimer = null;
   let disconnectGraceTimer = null;
-  let heartbeatTimer = null;
+  let libraryWaitTimer = null;
   let hudHideTimer = null;
   let wakeLockSentinel = null;
 
@@ -76,6 +75,19 @@
   let lastVideoTime = -1;
   let fallbackFramesThisSec = 0;
   let lastFpsTick = performance.now();
+
+  function topicsForPin(pin) {
+    const base = `tesladex/${pin}`;
+    return {
+      base,
+      status: `${base}/status`,
+      viewerReady: `${base}/viewer-ready`,
+      offer: `${base}/offer`,
+      answer: `${base}/answer`,
+      iceSender: `${base}/ice-sender`,
+      iceViewer: `${base}/ice-viewer`
+    };
+  }
 
   function safeJsonParse(raw) {
     try {
@@ -290,30 +302,14 @@
   function clearTimers() {
     clearTimeout(retryTimer);
     retryTimer = null;
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
     clearTimeout(disconnectGraceTimer);
     disconnectGraceTimer = null;
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
+    clearTimeout(libraryWaitTimer);
+    libraryWaitTimer = null;
   }
 
-  function startSocketHeartbeat() {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = setInterval(() => {
-      if (intentionallyDisconnected) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-        return;
-      }
-      if (peer && !peer.destroyed && !peer.disconnected && peer.socket && typeof peer.socket.send === 'function') {
-        try {
-          peer.socket.send({ type: 'HEARTBEAT' });
-        } catch (_) {
-          schedulePeerSessionReconnect();
-        }
-      }
-    }, HEARTBEAT_INTERVAL_MS);
+  function createSessionId() {
+    return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
   function closeMediaPeerConnection() {
@@ -342,157 +338,22 @@
     lastDecodedTotalFrames = 0;
   }
 
-  function cleanupConnections() {
-    if (dataConn) {
-      try {
-        dataConn.close();
-      } catch (_) {
-        // Ignore
-      }
-      dataConn = null;
-    }
-    closeMediaPeerConnection();
-  }
-
-  function senderPeerId() {
-    return `dexlink-sender-${activePin}`;
-  }
-
-  function createSessionId() {
-    return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-  }
-
-  function sendSignalToSender(signal) {
-    if (intentionallyDisconnected || !peer || peer.destroyed) return;
-
-    if (dataConn && dataConn.open) {
-      try {
-        dataConn.send(signal);
-      } catch (_) {
-        // Mirror over WSS below
-      }
-    }
-
-    if (peer.socket && typeof peer.socket.send === 'function') {
-      try {
-        peer.socket.send({
-          type: 'CANDIDATE',
-          dst: senderPeerId(),
-          payload: {
-            type: DEXLINK_SIGNAL_TYPE,
-            connectionId: DEXLINK_SIGNAL_CONN_ID,
-            signal
-          }
-        });
-      } catch (_) {
-        schedulePeerSessionReconnect();
-      }
-    }
-  }
-
-  function startHandshakeToSender() {
-    if (intentionallyDisconnected) return;
-    if (!peer || peer.destroyed || peer.disconnected) {
-      schedulePeerSessionReconnect();
-      return;
-    }
-    if (hasLiveVideo && mediaPc && (mediaPc.iceConnectionState === 'connected' || mediaPc.iceConnectionState === 'completed')) {
-      return;
-    }
-
-    closeMediaPeerConnection();
-    activeSessionId = createSessionId();
-    lastHandledOfferSeq = 0;
-
-    createMediaPeerConnection(activeSessionId);
-
-    const targetId = senderPeerId();
-    waitingSubtext.textContent = `A ligar ao Galaxy S26 Ultra (PIN ${activePin})…`;
-    setHudState('wait', 'A LIGAR DEX');
-    updateIceDiag('new', 'STUN P2P');
-
-    sendSignalToSender({
-      type: 'viewer-ready',
-      viewerId: peer.id,
-      sessionId: activeSessionId
-    });
-
+  function publishMqttJson(topic, payloadObj) {
+    if (intentionallyDisconnected || !mqttClient || !mqttClient.connected) return false;
     try {
-      if (dataConn) {
-        dataConn.close();
-      }
-      const conn = peer.connect(targetId, {
-        serialization: 'json',
-        reliable: true
-      });
-      dataConn = conn;
-
-      conn.on('open', () => {
-        if (intentionallyDisconnected || dataConn !== conn || hasLiveVideo) return;
-        if (lastHandledOfferSeq === 0) {
-          conn.send({
-            type: 'viewer-ready',
-            viewerId: peer.id,
-            sessionId: activeSessionId
-          });
-        }
-      });
-
-      conn.on('data', (raw) => {
-        if (intentionallyDisconnected) return;
-        const msg = typeof raw === 'string' ? safeJsonParse(raw) : raw;
-        if (msg && msg.type) {
-          handleIncomingSignal(msg);
-        }
-      });
+      mqttClient.publish(topic, JSON.stringify(payloadObj), { qos: 0, retain: false });
+      return true;
     } catch (_) {
-      // WSS TCP 443 path remains active
+      return false;
     }
-
-    scheduleHandshakeRetry();
   }
 
-  function scheduleHandshakeRetry(delayMs = RECONNECT_INTERVAL_MS) {
-    clearTimeout(retryTimer);
-    if (intentionallyDisconnected) return;
-    if (hasLiveVideo && mediaPc && (mediaPc.iceConnectionState === 'connected' || mediaPc.iceConnectionState === 'completed')) {
-      return;
-    }
-    retryTimer = setTimeout(() => {
-      if (intentionallyDisconnected) return;
-      if (!peer || peer.destroyed || peer.disconnected) {
-        initPeerSession();
-        return;
-      }
-      if (!hasLiveVideo) {
-        // Give active ICE checking one extra cycle before forcing a new session
-        if (mediaPc && mediaPc.iceConnectionState === 'checking' && lastHandledOfferSeq > 0) {
-          scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
-          return;
-        }
-        startHandshakeToSender();
-      }
-    }, delayMs);
-  }
-
-  function schedulePeerSessionReconnect() {
-    if (intentionallyDisconnected) return;
-    clearTimeout(reconnectTimer);
-    setHudState('offline', 'A RECONECTAR');
-    waitingSubtext.textContent = `Ligação PeerJS perdida. A reconectar ao PIN ${activePin} em 3s…`;
-    reconnectTimer = setTimeout(() => {
-      if (intentionallyDisconnected) return;
-      if (peer && !peer.destroyed && peer.disconnected) {
-        try {
-          peer.reconnect();
-          scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
-          return;
-        } catch (_) {
-          // Fall through to full re-init with same PIN
-        }
-      }
-      initPeerSession();
-    }, RECONNECT_INTERVAL_MS);
+  function isStreamHealthy() {
+    return Boolean(
+      hasLiveVideo &&
+      mediaPc &&
+      (mediaPc.iceConnectionState === 'connected' || mediaPc.iceConnectionState === 'completed')
+    );
   }
 
   async function detectActiveIceRoute(pc) {
@@ -522,6 +383,7 @@
 
   function createMediaPeerConnection(sessionId) {
     closeMediaPeerConnection();
+    const topics = topicsForPin(activePin);
 
     const pc = new RTCPeerConnection({
       iceServers: FREE_STUN_SERVERS,
@@ -557,14 +419,11 @@
       else if (candType === 'srflx' || candType === 'prflx') localCandidateCounts.srflx += 1;
       updateIceDiag(pc.iceConnectionState || lastIceState, lastIceDetail);
 
-      sendSignalToSender({
-        type: 'ice-candidate',
+      publishMqttJson(topics.iceViewer, {
         sessionId,
-        candidate: {
-          candidate: c.candidate,
-          sdpMid: c.sdpMid != null ? c.sdpMid : '0',
-          sdpMLineIndex: typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : 0
-        }
+        candidate: c.candidate,
+        sdpMid: c.sdpMid != null ? c.sdpMid : '0',
+        sdpMLineIndex: typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : 0
       });
     };
 
@@ -585,22 +444,66 @@
       } else if (iceState === 'failed') {
         clearTimeout(disconnectGraceTimer);
         updateIceDiag('failed', 'STUN P2P');
-        handleStreamLost(`ICE falhou. A reconectar automaticamente ao PIN ${activePin}…`);
+        handleStreamLost(`ICE falhou. A reconectar automaticamente à sala ${activePin}…`);
       } else if (iceState === 'disconnected') {
         updateIceDiag('disconnected', 'STUN P2P');
         setHudState('wait', 'A RECONECTAR');
         clearTimeout(disconnectGraceTimer);
         disconnectGraceTimer = setTimeout(() => {
           if (!intentionallyDisconnected && mediaPc === pc && pc.iceConnectionState === 'disconnected') {
-            handleStreamLost(`ICE desconectado. A reconectar ao PIN ${activePin}…`);
+            handleStreamLost(`ICE desconectado. A reconectar à sala ${activePin}…`);
           }
         }, RECONNECT_INTERVAL_MS);
       } else if (iceState === 'closed') {
         clearTimeout(disconnectGraceTimer);
         updateIceDiag('closed', 'STUN P2P');
-        handleStreamLost(`Ligação encerrada. A reconectar ao PIN ${activePin}…`);
+        handleStreamLost(`Ligação encerrada. A reconectar à sala ${activePin}…`);
       }
     };
+  }
+
+  function startHandshakeToSender() {
+    if (intentionallyDisconnected || isStreamHealthy()) return;
+    if (!mqttClient || !mqttClient.connected) return;
+
+    const topics = topicsForPin(activePin);
+    activeSessionId = createSessionId();
+    lastHandledOfferSeq = 0;
+
+    createMediaPeerConnection(activeSessionId);
+
+    waitingSubtext.textContent =
+      senderStatus === 'online'
+        ? `Galaxy S26 Ultra online (${topics.base}). A pedir oferta 2K…`
+        : `A aguardar Galaxy S26 Ultra em ${topics.base}…`;
+    setHudState('wait', 'A LIGAR DEX');
+    updateIceDiag('new', 'STUN P2P');
+
+    publishMqttJson(topics.viewerReady, {
+      viewerId: viewerClientId,
+      sessionId: activeSessionId
+    });
+
+    scheduleHandshakeRetry();
+  }
+
+  function scheduleHandshakeRetry(delayMs = RECONNECT_INTERVAL_MS) {
+    clearTimeout(retryTimer);
+    if (intentionallyDisconnected || isStreamHealthy()) return;
+
+    retryTimer = setTimeout(() => {
+      if (intentionallyDisconnected || isStreamHealthy()) return;
+      if (!mqttClient || !mqttClient.connected) {
+        scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
+        return;
+      }
+      // Give active ICE checking one extra cycle before forcing a new handshake
+      if (mediaPc && mediaPc.iceConnectionState === 'checking' && lastHandledOfferSeq > 0) {
+        scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
+        return;
+      }
+      startHandshakeToSender();
+    }, delayMs);
   }
 
   /**
@@ -608,8 +511,9 @@
    * flushing queued `pendingIceCandidates` strictly AFTER `setRemoteDescription` resolves.
    */
   async function handleIncomingOffer(msg) {
+    if (intentionallyDisconnected || !msg || !msg.sdp) return;
     const sessionId = msg.sessionId || activeSessionId;
-    if (sessionId !== activeSessionId || !msg.sdp) return;
+    if (activeSessionId && sessionId !== activeSessionId) return;
 
     const offerSeq = Number(msg.offerSeq || 1);
     const isIceRestart = Boolean(msg.iceRestart);
@@ -617,7 +521,8 @@
     lastHandledOfferSeq = offerSeq;
 
     if (!mediaPc) {
-      createMediaPeerConnection(sessionId);
+      activeSessionId = sessionId || createSessionId();
+      createMediaPeerConnection(activeSessionId);
     }
     const pc = mediaPc;
     if (!pc) return;
@@ -628,8 +533,10 @@
       updateIceDiag('checking', 'restart');
     } else {
       waitingSubtext.textContent = 'Oferta 2K recebida. A negociar candidatos ICE…';
-      updateIceDiag('checking', lastIceDetail);
+      updateIceDiag('checking', 'STUN P2P');
     }
+
+    const topics = topicsForPin(activePin);
 
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
@@ -648,26 +555,34 @@
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      sendSignalToSender({
-        type: 'sdp-answer',
-        sessionId,
+      publishMqttJson(topics.answer, {
+        sessionId: activeSessionId,
         offerSeq,
         sdp: answer.sdp
       });
     } catch (_) {
-      handleStreamLost(`Erro SDP. A reconectar ao PIN ${activePin}…`);
+      handleStreamLost(`Erro SDP. A reconectar à sala ${activePin}…`);
     }
   }
 
   async function handleIncomingRemoteIceCandidate(msg) {
+    if (intentionallyDisconnected || !msg) return;
     const sessionId = msg.sessionId || activeSessionId;
-    if (sessionId !== activeSessionId || !msg.candidate || !msg.candidate.candidate) return;
+    if (activeSessionId && sessionId !== activeSessionId) return;
 
-    const candInit = {
-      candidate: msg.candidate.candidate,
-      sdpMid: msg.candidate.sdpMid != null ? msg.candidate.sdpMid : '0',
-      sdpMLineIndex: typeof msg.candidate.sdpMLineIndex === 'number' ? msg.candidate.sdpMLineIndex : 0
-    };
+    const candidateStr = typeof msg.candidate === 'string'
+      ? msg.candidate
+      : (msg.candidate && msg.candidate.candidate) || '';
+    if (!candidateStr) return;
+
+    const sdpMid = msg.sdpMid != null
+      ? msg.sdpMid
+      : (msg.candidate && msg.candidate.sdpMid != null ? msg.candidate.sdpMid : '0');
+    const sdpMLineIndex = typeof msg.sdpMLineIndex === 'number'
+      ? msg.sdpMLineIndex
+      : (msg.candidate && typeof msg.candidate.sdpMLineIndex === 'number' ? msg.candidate.sdpMLineIndex : 0);
+
+    const candInit = { candidate: candidateStr, sdpMid, sdpMLineIndex };
     const key = `${sessionId}|${candInit.sdpMid}|${candInit.sdpMLineIndex}|${candInit.candidate}`;
     if (seenRemoteCandidates.has(key)) return;
     seenRemoteCandidates.add(key);
@@ -683,23 +598,30 @@
     }
   }
 
-  function handleIncomingSignal(msg) {
-    if (intentionallyDisconnected || !msg || !msg.type) return;
-    switch (msg.type) {
-      case 'sdp-offer':
-        handleIncomingOffer(msg);
-        break;
-      case 'ice-candidate':
-        handleIncomingRemoteIceCandidate(msg);
-        break;
-      default:
-        break;
+  function handleStatusMessage(rawStatus) {
+    const normalized = String(rawStatus || '').trim().toLowerCase();
+    senderStatus = normalized;
+    const topics = topicsForPin(activePin);
+
+    if (normalized === 'online') {
+      if (!isStreamHealthy()) {
+        waitingSubtext.textContent = `Galaxy S26 Ultra online em ${topics.base}. A ligar…`;
+        startHandshakeToSender();
+      }
+    } else if (normalized === 'offline') {
+      if (mediaPc || hasLiveVideo) {
+        handleStreamLost(`Galaxy S26 Ultra offline (${topics.base}). A aguardar retoma automática…`);
+      } else {
+        waitingSubtext.textContent = `Galaxy S26 Ultra offline em ${topics.base}. A aguardar início da transmissão…`;
+        setHudState('wait', 'AGUARDAR DEX');
+        updateIceDiag('waiting', 'offline');
+      }
     }
   }
 
   function handleStreamLost(message) {
     if (intentionallyDisconnected) return;
-    cleanupConnections();
+    closeMediaPeerConnection();
     clearCanvas();
     waitingOverlay.classList.remove('hidden');
     waitingSubtext.textContent = message;
@@ -709,91 +631,96 @@
     scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
   }
 
-  function initPeerSession() {
-    if (intentionallyDisconnected) return;
-    clearTimers();
-    cleanupConnections();
-
-    if (peer) {
+  function closeMqttClient() {
+    if (mqttClient) {
       try {
-        peer.destroy();
+        mqttClient.removeAllListeners();
+        mqttClient.end(true);
       } catch (_) {
         // Ignore
       }
-      peer = null;
+      mqttClient = null;
     }
+  }
 
-    if (typeof window.Peer !== 'function') {
+  function initMqttSession() {
+    if (intentionallyDisconnected) return;
+    clearTimers();
+    closeMediaPeerConnection();
+    closeMqttClient();
+
+    if (!window.mqtt || typeof window.mqtt.connect !== 'function') {
       waitingOverlay.classList.remove('hidden');
-      waitingSubtext.textContent = 'A aguardar ligação à internet para carregar PeerJS…';
+      waitingSubtext.textContent = 'A aguardar ligação à internet para carregar MQTT WSS…';
       setHudState('offline', 'OFFLINE');
-      reconnectTimer = setTimeout(initPeerSession, RECONNECT_INTERVAL_MS);
+      libraryWaitTimer = setTimeout(initMqttSession, RECONNECT_INTERVAL_MS);
       return;
     }
 
-    const suffix = Math.random().toString(36).slice(2, 6);
-    const viewerId = `dexlink-viewer-${activePin}-${suffix}`;
+    const topics = topicsForPin(activePin);
+    senderStatus = 'unknown';
+    viewerClientId = `dexlink-tesla-${activePin}-${Math.random().toString(36).slice(2, 8)}`;
 
-    setHudState('wait', 'A LIGAR PEERJS');
-    waitingSubtext.textContent = `A ligar ao servidor PeerJS (PIN ${activePin})…`;
-    updateIceDiag('new', '');
+    setHudState('wait', 'A LIGAR MQTT');
+    waitingSubtext.textContent = `A ligar a ${topics.base} via EMQX WSS…`;
+    updateIceDiag('new', 'MQTT WSS');
 
-    peer = new window.Peer(viewerId, {
-      host: '0.peerjs.com',
-      port: 443,
-      path: '/',
-      secure: true,
-      debug: 0,
-      config: {
-        iceServers: FREE_STUN_SERVERS,
-        iceTransportPolicy: 'all',
-        iceCandidatePoolSize: 4
-      }
+    const client = window.mqtt.connect(MQTT_BROKER_URL, {
+      clientId: viewerClientId,
+      clean: true,
+      keepalive: MQTT_KEEPALIVE_SEC,
+      reconnectPeriod: RECONNECT_INTERVAL_MS,
+      connectTimeout: 8000,
+      protocolVersion: 4
     });
+    mqttClient = client;
 
-    if (peer.socket && typeof peer.socket.on === 'function') {
-      peer.socket.on('message', (rawMsg) => {
-        if (
-          rawMsg &&
-          rawMsg.type === 'CANDIDATE' &&
-          rawMsg.payload &&
-          rawMsg.payload.type === DEXLINK_SIGNAL_TYPE &&
-          rawMsg.payload.signal
-        ) {
-          handleIncomingSignal(rawMsg.payload.signal);
+    client.on('connect', () => {
+      if (intentionallyDisconnected || mqttClient !== client) return;
+      client.subscribe([topics.status, topics.offer, topics.iceSender], { qos: 0 }, () => {
+        if (intentionallyDisconnected || mqttClient !== client) return;
+        if (!isStreamHealthy()) {
+          startHandshakeToSender();
         }
       });
-    }
-
-    peer.on('open', () => {
-      if (intentionallyDisconnected) return;
-      startSocketHeartbeat();
-      startHandshakeToSender();
     });
 
-    peer.on('disconnected', () => {
-      if (intentionallyDisconnected) return;
-      updateIceDiag('disconnected', 'peerjs');
-      schedulePeerSessionReconnect();
-    });
-
-    peer.on('close', () => {
-      if (intentionallyDisconnected) return;
-      updateIceDiag('closed', 'peerjs');
-      schedulePeerSessionReconnect();
-    });
-
-    peer.on('error', (err) => {
-      if (intentionallyDisconnected) return;
-      if (err && err.type === 'peer-unavailable') {
-        waitingSubtext.textContent = `A aguardar app DeXLink (PIN ${activePin})… nova tentativa em 3s`;
-        setHudState('wait', 'AGUARDAR DEX');
-        updateIceDiag('waiting', 'sender offline');
-        scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
-        return;
+    client.on('message', (topic, payloadBuffer) => {
+      if (intentionallyDisconnected || mqttClient !== client) return;
+      const text = payloadBuffer ? payloadBuffer.toString() : '';
+      if (topic === topics.status) {
+        handleStatusMessage(text);
+      } else if (topic === topics.offer) {
+        const msg = safeJsonParse(text);
+        if (msg) handleIncomingOffer(msg);
+      } else if (topic === topics.iceSender) {
+        const msg = safeJsonParse(text);
+        if (msg) handleIncomingRemoteIceCandidate(msg);
       }
-      updateIceDiag('failed', err && err.type ? err.type : 'peerjs');
-      schedulePeerSessionReconnect();
+    });
+
+    client.on('reconnect', () => {
+      if (intentionallyDisconnected || mqttClient !== client) return;
+      if (!isStreamHealthy()) {
+        setHudState('offline', 'A RECONECTAR');
+        waitingSubtext.textContent = `MQTT a reconectar à sala ${activePin}…`;
+        updateIceDiag('reconnecting', 'MQTT WSS');
+      }
+    });
+
+    client.on('offline', () => {
+      if (intentionallyDisconnected || mqttClient !== client) return;
+      if (!isStreamHealthy()) {
+        setHudState('offline', 'MQTT OFFLINE');
+        updateIceDiag('offline', 'MQTT WSS');
+      }
+    });
+
+    client.on('error', () => {
+      if (intentionallyDisconnected || mqttClient !== client) return;
+      if (!isStreamHealthy()) {
+        setHudState('offline', 'ERRO MQTT');
+      }
     });
   }
 
@@ -816,7 +743,7 @@
     clearCanvas();
 
     requestWakeLock();
-    initPeerSession();
+    initMqttSession();
     scheduleHudAutoHide();
   }
 
@@ -824,16 +751,8 @@
     intentionallyDisconnected = true;
     clearTimers();
     clearTimeout(hudHideTimer);
-    cleanupConnections();
-
-    if (peer) {
-      try {
-        peer.destroy();
-      } catch (_) {
-        // Ignore
-      }
-      peer = null;
-    }
+    closeMediaPeerConnection();
+    closeMqttClient();
 
     clearCanvas();
     waitingOverlay.classList.add('hidden');
@@ -891,17 +810,19 @@
       if (!wakeLockSentinel) {
         requestWakeLock();
       }
-      if (!peer || peer.destroyed || peer.disconnected) {
-        initPeerSession();
+      if (!mqttClient) {
+        initMqttSession();
+      } else if (mqttClient.connected && !isStreamHealthy()) {
+        startHandshakeToSender();
       }
     }
   });
 
   window.addEventListener('online', () => {
     if (!intentionallyDisconnected) {
-      if (!peer || peer.destroyed || peer.disconnected) {
-        initPeerSession();
-      } else if (!hasLiveVideo) {
+      if (!mqttClient) {
+        initMqttSession();
+      } else if (mqttClient.connected && !isStreamHealthy()) {
         startHandshakeToSender();
       }
     }

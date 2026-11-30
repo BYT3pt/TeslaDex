@@ -14,14 +14,15 @@ import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
-import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
+import com.example.model.SignalingState
 import com.example.model.StreamSettings
 import com.example.model.StreamTelemetry
 import com.example.shizuku.ShizukuDisplayManager
 import com.example.shizuku.ShizukuTouchpadInjector
 import com.example.touchpad.DexCursorOverlayManager
 import com.example.webrtc.DexWebRtcPublisher
+import com.example.webrtc.MqttSignalingClient
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,8 +30,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Foreground Service (mediaProjection) managing the hardware-accelerated WebRTC P2P (STUN-only)
- * publisher (DexWebRtcPublisher) and PeerJS signaling session for Samsung DeX -> Tesla Model 3.
+ * Foreground Service (`mediaProjection`) managing the hardware-accelerated WebRTC P2P (STUN-only)
+ * publisher (`DexWebRtcPublisher`) and MQTT WSS signaling (`wss://broker.emqx.io:8084/mqtt`)
+ * completely decoupled from `MainActivity` so Touchpad mode and rotations never interrupt streaming.
  */
 class ScreenCaptureService : Service() {
 
@@ -73,7 +75,7 @@ class ScreenCaptureService : Service() {
 
     private var publisher: DexWebRtcPublisher? = null
     private var activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K
-    private var activePeerId: String = "dexlink-sender-1234"
+    private var activeRoomTopic: String = "tesladex/1234"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -105,7 +107,7 @@ class ScreenCaptureService : Service() {
 
         if (resultData == null) {
             _telemetry.value = StreamTelemetry(
-                state = PeerSignalingState.ERROR,
+                state = SignalingState.ERROR,
                 errorMessage = "Permissão MediaProjection inválida."
             )
             stopSelf()
@@ -116,10 +118,10 @@ class ScreenCaptureService : Service() {
         publisher = null
 
         activeResolution = resolution
-        activePeerId = "dexlink-sender-$roomPin"
+        activeRoomTopic = MqttSignalingClient.topicPrefixForPin(roomPin)
 
         createNotificationChannel()
-        val initialNotification = buildNotification("A ligar ao PeerJS ($activePeerId)…")
+        val initialNotification = buildNotification("A ligar ao broker MQTT ($activeRoomTopic)…")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -131,8 +133,8 @@ class ScreenCaptureService : Service() {
         }
 
         _telemetry.value = StreamTelemetry(
-            state = PeerSignalingState.REGISTERING,
-            peerId = activePeerId,
+            state = SignalingState.REGISTERING,
+            roomTopic = activeRoomTopic,
             activeDisplayId = displayId,
             activeResolution = resolution
         )
@@ -140,7 +142,6 @@ class ScreenCaptureService : Service() {
         try {
             val newPublisher = DexWebRtcPublisher(
                 context = applicationContext,
-                peerId = activePeerId,
                 settings = streamSettings,
                 displayId = displayId,
                 projectionResultCode = resultCode,
@@ -154,12 +155,12 @@ class ScreenCaptureService : Service() {
                         )
                     }
                     val statusMsg = when (newState) {
-                        PeerSignalingState.REGISTERING -> "A ligar ao servidor PeerJS…"
-                        PeerSignalingState.WAITING_TESLA -> "A aguardar Tesla · PIN $roomPin"
-                        PeerSignalingState.NEGOTIATING -> "A negociar WebRTC (ICE: ${iceState ?: "checking"})…"
-                        PeerSignalingState.CONNECTED -> "Tesla Conectado · ${resolution.shortLabel} WebRTC"
-                        PeerSignalingState.ERROR -> error ?: "Erro WebRTC"
-                        PeerSignalingState.IDLE -> "Parado"
+                        SignalingState.REGISTERING -> "A ligar ao MQTT WSS ($activeRoomTopic)…"
+                        SignalingState.WAITING_TESLA -> "Online · A aguardar Tesla (PIN $roomPin)"
+                        SignalingState.NEGOTIATING -> "A negociar WebRTC P2P (ICE: ${iceState ?: "checking"})…"
+                        SignalingState.CONNECTED -> "Tesla Conectado · ${resolution.shortLabel} WebRTC P2P"
+                        SignalingState.ERROR -> error ?: "Erro WebRTC"
+                        SignalingState.IDLE -> "Parado"
                     }
                     updateNotification(statusMsg)
                 },
@@ -178,7 +179,7 @@ class ScreenCaptureService : Service() {
                             activeCodec = stats.activeCodec
                         )
                     }
-                    if (_telemetry.value.state == PeerSignalingState.CONNECTED) {
+                    if (_telemetry.value.state == SignalingState.CONNECTED) {
                         val mbpsText = String.format(Locale.US, "%.1f", stats.bitrateMbps)
                         updateNotification(
                             "Tesla Conectado · ${stats.activeCodec} · ${stats.fps} FPS · $mbpsText Mbps (${stats.iceRouteLabel})"
@@ -193,8 +194,8 @@ class ScreenCaptureService : Service() {
             newPublisher.start()
         } catch (t: Throwable) {
             _telemetry.value = StreamTelemetry(
-                state = PeerSignalingState.ERROR,
-                peerId = activePeerId,
+                state = SignalingState.ERROR,
+                roomTopic = activeRoomTopic,
                 errorMessage = t.localizedMessage ?: "Falha ao iniciar captura WebRTC."
             )
             stopStreamingAndSelf()
@@ -213,10 +214,10 @@ class ScreenCaptureService : Service() {
 
         _telemetry.update { prev ->
             StreamTelemetry(
-                state = if (prev.state == PeerSignalingState.ERROR) PeerSignalingState.ERROR else PeerSignalingState.IDLE,
-                peerId = activePeerId,
+                state = if (prev.state == SignalingState.ERROR) SignalingState.ERROR else SignalingState.IDLE,
+                roomTopic = activeRoomTopic,
                 activeResolution = activeResolution,
-                errorMessage = if (prev.state == PeerSignalingState.ERROR) prev.errorMessage else null
+                errorMessage = if (prev.state == SignalingState.ERROR) prev.errorMessage else null
             )
         }
 

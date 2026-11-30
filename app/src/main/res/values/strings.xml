@@ -1,18 +1,18 @@
 <resources>
     <string name="app_name">DeXLink</string>
     <string name="hero_subtitle">Samsung DeX WebRTC P2P para Tesla Model 3</string>
-    <string name="hero_badge_spec">GITHUB PAGES HTTPS · WEBRTC P2P · 2K 60 FPS</string>
+    <string name="hero_badge_spec">MQTT WSS · WEBRTC P2P STUN · 2K 60 FPS</string>
     <string name="status_idle">PRONTO</string>
-    <string name="status_registering">A LIGAR PEERJS…</string>
+    <string name="status_registering">A LIGAR MQTT…</string>
     <string name="status_waiting_tesla">A AGUARDAR TESLA</string>
     <string name="status_negotiating">A NEGOCIAR P2P…</string>
     <string name="status_connected">TESLA CONECTADO</string>
     <string name="status_error">ERRO DE SINALIZAÇÃO</string>
-    <string name="section_peer_room">Sala WebRTC P2P (PeerJS)</string>
+    <string name="section_mqtt_room">Sala WebRTC P2P (MQTT WSS)</string>
     <string name="label_room_pin">PIN da Sala (4 dígitos)</string>
     <string name="placeholder_room_pin">1234</string>
-    <string name="label_peer_id_prefix">ID PeerJS:</string>
-    <string name="hint_peer_p2p">Abra a sua página GitHub Pages no browser do Tesla e introduza este PIN. O vídeo viaja em P2P direto pelo Wi-Fi.</string>
+    <string name="label_mqtt_topic_prefix">Tópico MQTT:</string>
+    <string name="hint_mqtt_p2p">Abra a página GitHub Pages no browser do Tesla e introduza este PIN. A sinalização usa EMQX MQTT WSS e o vídeo viaja em P2P direto.</string>
     <string name="error_invalid_pin">Introduza exatamente 4 dígitos numéricos (ex: 1234)</string>
     <string name="section_display">Ecrã de Origem (DisplayManager)</string>
     <string name="badge_dex_secondary">DEX / SECUNDÁRIO</string>

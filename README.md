@@ -1,14 +1,15 @@
-# DeXLink — Samsung DeX 2K 60 FPS para Tesla Model 3 (GitHub Pages + WebRTC P2P)
+# DeXLink — Samsung DeX 2K 60 FPS para Tesla Model 3 (GitHub Pages + MQTT WSS + WebRTC P2P)
 
-Sistema **GitHub Pages (HTTPS porta 443)** + **WebRTC Peer-to-Peer (PeerJS)** para transmitir o ecrã secundário **Samsung DeX** de um **Samsung Galaxy S26 Ultra** para o browser do **Tesla Model 3** a **2K @ 60 FPS**, contornando o bloqueio da firewall do Tesla a IPs privados (`10.x.x.x` / `192.168.x.x`) e portas não-padrão (`8080`/`8443`), com o vídeo a viajar diretamente em **P2P pelo Wi-Fi local** (ICE/STUN local).
+Sistema **GitHub Pages (HTTPS porta 443)** + **MQTT over WebSocket (`wss://broker.emqx.io:8084/mqtt`)** + **WebRTC P2P (STUN público gratuito)** para transmitir o ecrã secundário **Samsung DeX** de um **Samsung Galaxy S26 Ultra** para o browser do **Tesla Model 3** a **2K @ 60 FPS** — zero contas, zero servidores externos pagos e zero bloqueios da firewall do Tesla.
 
 ## Arquitetura do Repositório
 
 ```text
 .
 ├── docs/                                  # Cliente Web publicado no GitHub Pages (HTTPS 443)
-│   ├── index.html                         # <video> oculto + <canvas> 100vw×100vh (#000000)
-│   ├── app.js                             # PeerJS 1.5.4 + Canvas rAF 60fps + WakeLock + HUD 5s
+│   ├── .nojekyll                          # Desativa Jekyll para publicação estática direta
+│   ├── index.html                         # <video> oculto + <canvas> 100vw×100vh (#000000) + cache-busting
+│   ├── app.js                             # MQTT.js WSS + WebRTC STUN P2P + Canvas rAF 60fps + Auto-Reconnect
 │   └── styles.css
 ├── app/                                   # App Android Nativa (Kotlin + Jetpack Compose + WebRTC)
 │   └── src/main/java/com/example/
@@ -16,34 +17,41 @@ Sistema **GitHub Pages (HTTPS porta 443)** + **WebRTC Peer-to-Peer (PeerJS)** pa
 │       ├── data/
 │       │   ├── DisplayMonitor.kt          # Deteção DisplayManager (DeX secundário)
 │       │   └── StreamSettingsRepository.kt
+│       ├── shizuku/
+│       │   ├── ShizukuDisplayManager.kt   # Modo One-Click DeX (overlay_display_devices 1080p/2K)
+│       │   └── ShizukuTouchpadInjector.kt # Injeção de cursor/cliques/scroll no Display ID do DeX
+│       ├── touchpad/
+│       │   └── DexCursorOverlayManager.kt # Cursor visual sobre o ecrã secundário DeX
 │       ├── webrtc/
 │       │   ├── DexScreenCapturer.kt       # MediaProjection + VirtualDisplay -> OpenGL Surface
-│       │   ├── PeerJsSignalingClient.kt   # Sinalização WSS nativa (0.peerjs.com:443)
-│       │   └── DexWebRtcPublisher.kt      # WebRTC Hardware VideoTrack (2K 60fps, sem áudio)
+│       │   ├── MqttPacketCodec.kt         # Codificador/descodificador binário MQTT 3.1.1
+│       │   ├── MqttSignalingClient.kt     # Sinalização MQTT WSS (broker.emqx.io:8084/mqtt, keep-alive 10s)
+│       │   ├── SdpCodecHelper.kt          # Priorização H.264 / VP8
+│       │   └── DexWebRtcPublisher.kt      # WebRTC Hardware VideoTrack (2K 60fps, STUN P2P, auto-reconnect)
 │       ├── service/
-│       │   └── ScreenCaptureService.kt    # ForegroundService mediaProjection
+│       │   └── ScreenCaptureService.kt    # ForegroundService mediaProjection (isolado da UI)
 │       └── ui/
 │           ├── DexStreamViewModel.kt
-│           └── DexStreamScreen.kt
+│           ├── DexStreamScreen.kt
+│           ├── IceDiagnosticsStrip.kt
+│           └── DexTouchpadScreen.kt
 └── .github/workflows/
-    ├── build-apk.yml                      # Compila DeXLink-debug-apk (JDK 21)
-    └── deploy-pages.yml                   # Publica /docs no GitHub Pages automaticamente
+    ├── build-apk.yml                      # Testes + APK DeXLink-debug-apk (JDK 21) a cada push em main
+    └── deploy-pages.yml                   # Publica /docs com cache-busting SHA no GitHub Pages em main
 ```
 
----
+## Tópicos MQTT (`wss://broker.emqx.io:8084/mqtt`)
 
-## 1. Ativar GitHub Pages e Obter o APK
+Isolados pelo PIN de 4 dígitos configurado na app e no browser:
+- `tesladex/<PIN>/status` — `"online"` / `"offline"` (`retain: true` + LWT automático)
+- `tesladex/<PIN>/viewer-ready` — pedido de ligação enviado pelo browser do Tesla
+- `tesladex/<PIN>/offer` — SDP Offer enviado pelo Galaxy S26 Ultra
+- `tesladex/<PIN>/answer` — SDP Answer enviado pelo browser do Tesla
+- `tesladex/<PIN>/ice-sender` / `tesladex/<PIN>/ice-viewer` — troca Trickle ICE com fila `pendingIceCandidates`
 
-1. Faça push do repositório para a branch `main` no GitHub.
-2. **GitHub Pages:** No repositório, abra **Settings → Pages → Build and deployment → Source** e escolha **GitHub Actions**. O workflow `deploy-pages.yml` publica automaticamente `/docs` em:
-   `https://<teu-utilizador>.github.io/<teu-repo>/`
-3. **APK Android:** Abra o separador **Actions → Build DeXLink Debug APK** e descarregue o artefacto **`DeXLink-debug-apk`** (`app-debug.apk`) diretamente no Galaxy S26 Ultra.
+## Como Usar no Carro
 
----
-
-## 2. Como Usar no Carro (Galaxy S26 Ultra + Tesla Model 3)
-
-1. **Hotspot CGNAT + TURN Dinâmico (Metered.ca):** Na app Android **DeXLink**, cole a sua URL gratuita da API do Metered.ca (`https://<app>.metered.live/api/v1/turn/credentials?apiKey=<KEY>`) ou configure um servidor TURN manual e carregue em **Testar TURN**. Os servidores TURN são sincronizados automaticamente com o browser do Tesla no handshake PeerJS (sem editar código), mantendo `stun.l.google.com`, `stun1.l.google.com` e `stun.cloudflare.com` como fallback STUN.
-2. **Modo One-Click com Shizuku:** Autorize o badge **Shizuku** no topo da app para que **Iniciar Transmissão DeX** crie automaticamente o ecrã virtual `2560×1440` ou `1920×1080`, selecione o `Display ID` do DeX e limpe tudo ao carregar em **Parar Transmissão** (mantendo seleção manual para adaptadores USB-C / HDMI Dummy Plug).
-3. **Áudio Bluetooth:** Emparelhe o S26 Ultra ao Tesla por Bluetooth e selecione **Tesla Model 3** em **Definições do Samsung DeX → Saída de áudio**.
-4. **No Browser do Tesla Model 3:** Abra `https://<teu-utilizador>.github.io/<teu-repo>/`, introduza o PIN (`1234`) e toque em **Conectar Monitor**. Verifique na app Android os contadores `host`, `srflx` e `relay` para confirmar imediatamente a autenticação TURN.
+1. **GitHub Pages:** Em **Settings → Pages → Build and deployment → Source**, selecione **GitHub Actions**. Cada push em `main` atualiza automaticamente o site e gera o artefacto **`DeXLink-debug-apk`**.
+2. **No Galaxy S26 Ultra:** Instale o APK, autorize o **Shizuku** no topo da app, confirme o PIN (`1234`) e carregue em **Iniciar Transmissão DeX** (modo One-Click cria automaticamente o ecrã virtual DeX e limpa ao parar; use **Touchpad DeX** para controlar o cursor).
+3. **Áudio Bluetooth:** Emparelhe o S26 Ultra ao Tesla por Bluetooth e selecione o carro na saída de áudio do Samsung DeX.
+4. **No Browser do Tesla Model 3:** Abra a sua página GitHub Pages, introduza o mesmo PIN (`1234`) e toque em **Conectar Monitor**.

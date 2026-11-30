@@ -48,7 +48,7 @@ data class IceCandidateCounts(
         get() = host + srflx
 }
 
-enum class PeerSignalingState {
+enum class SignalingState {
     IDLE,
     REGISTERING,
     WAITING_TESLA,
@@ -58,8 +58,8 @@ enum class PeerSignalingState {
 }
 
 data class StreamTelemetry(
-    val state: PeerSignalingState = PeerSignalingState.IDLE,
-    val peerId: String = "dexlink-sender-1234",
+    val state: SignalingState = SignalingState.IDLE,
+    val roomTopic: String = "tesladex/1234",
     val fps: Int = 0,
     val bitrateMbps: Float = 0f,
     val iceState: String = "idle",
@@ -71,10 +71,10 @@ data class StreamTelemetry(
     val errorMessage: String? = null
 ) {
     val isActive: Boolean
-        get() = state == PeerSignalingState.REGISTERING ||
-            state == PeerSignalingState.WAITING_TESLA ||
-            state == PeerSignalingState.NEGOTIATING ||
-            state == PeerSignalingState.CONNECTED
+        get() = state == SignalingState.REGISTERING ||
+            state == SignalingState.WAITING_TESLA ||
+            state == SignalingState.NEGOTIATING ||
+            state == SignalingState.CONNECTED
 }
 
 data class StreamSettings(
@@ -83,6 +83,6 @@ data class StreamSettings(
     val selectedDisplayId: Int = -1,
     val allowPrimaryForTest: Boolean = false
 ) {
-    val senderPeerId: String
-        get() = "dexlink-sender-${roomPin.ifBlank { "1234" }}"
+    val mqttTopicPrefix: String
+        get() = "tesladex/${roomPin.ifBlank { "1234" }}"
 }

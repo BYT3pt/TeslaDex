@@ -4,9 +4,14 @@ on:
   push:
     branches:
       - main
-      - master
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
@@ -46,13 +51,13 @@ jobs:
             fi
           fi
 
-      - name: Build Debug APK
+      - name: Run Unit Tests & Build Debug APK
         run: |
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon --stacktrace
+            ./gradlew :app:testDebugUnitTest --tests com.example.ExampleUnitTest assembleDebug --no-daemon --stacktrace
           else
-            gradle assembleDebug --no-daemon --stacktrace
+            gradle :app:testDebugUnitTest --tests com.example.ExampleUnitTest assembleDebug --no-daemon --stacktrace
           fi
 
       - name: Upload Debug APK
@@ -61,4 +66,5 @@ jobs:
           name: DeXLink-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          overwrite: true
           retention-days: 30

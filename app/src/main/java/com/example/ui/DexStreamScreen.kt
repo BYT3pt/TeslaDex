@@ -78,8 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.DisplayOption
-import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
+import com.example.model.SignalingState
 import com.example.model.StreamTelemetry
 import com.example.shizuku.ShizukuStatus
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -155,10 +155,10 @@ fun DexStreamScreen(
                     }
                 }
 
-                item(key = "peer_room") {
-                    PeerRoomCard(
+                item(key = "mqtt_room") {
+                    MqttRoomCard(
                         roomPin = uiState.settings.roomPin,
-                        senderPeerId = uiState.settings.senderPeerId,
+                        mqttTopicPrefix = uiState.settings.mqttTopicPrefix,
                         isPinValid = uiState.isPinValid,
                         signalingState = uiState.telemetry.state,
                         enabled = controlsEnabled,
@@ -204,24 +204,24 @@ private fun CockpitHeroCard(
 ) {
     val statusColor by animateColorAsState(
         targetValue = when (telemetry.state) {
-            PeerSignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
-            PeerSignalingState.REGISTERING,
-            PeerSignalingState.WAITING_TESLA,
-            PeerSignalingState.NEGOTIATING -> MaterialTheme.colorScheme.tertiary
-            PeerSignalingState.ERROR -> MaterialTheme.colorScheme.error
-            PeerSignalingState.IDLE -> MaterialTheme.colorScheme.primary
+            SignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
+            SignalingState.REGISTERING,
+            SignalingState.WAITING_TESLA,
+            SignalingState.NEGOTIATING -> MaterialTheme.colorScheme.tertiary
+            SignalingState.ERROR -> MaterialTheme.colorScheme.error
+            SignalingState.IDLE -> MaterialTheme.colorScheme.primary
         },
         animationSpec = spring(),
-        label = "peer_status_color"
+        label = "signaling_status_color"
     )
 
     val statusText = when (telemetry.state) {
-        PeerSignalingState.IDLE -> stringResource(R.string.status_idle)
-        PeerSignalingState.REGISTERING -> stringResource(R.string.status_registering)
-        PeerSignalingState.WAITING_TESLA -> stringResource(R.string.status_waiting_tesla)
-        PeerSignalingState.NEGOTIATING -> stringResource(R.string.status_negotiating)
-        PeerSignalingState.CONNECTED -> stringResource(R.string.status_connected)
-        PeerSignalingState.ERROR -> stringResource(R.string.status_error)
+        SignalingState.IDLE -> stringResource(R.string.status_idle)
+        SignalingState.REGISTERING -> stringResource(R.string.status_registering)
+        SignalingState.WAITING_TESLA -> stringResource(R.string.status_waiting_tesla)
+        SignalingState.NEGOTIATING -> stringResource(R.string.status_negotiating)
+        SignalingState.CONNECTED -> stringResource(R.string.status_connected)
+        SignalingState.ERROR -> stringResource(R.string.status_error)
     }
 
     Card(
@@ -480,16 +480,16 @@ private fun TelemetryMetricTile(
 }
 
 @Composable
-private fun PeerRoomCard(
+private fun MqttRoomCard(
     roomPin: String,
-    senderPeerId: String,
+    mqttTopicPrefix: String,
     isPinValid: Boolean,
-    signalingState: PeerSignalingState,
+    signalingState: SignalingState,
     enabled: Boolean,
     onRoomPinChange: (String) -> Unit
 ) {
     SectionCard(
-        title = stringResource(R.string.section_peer_room),
+        title = stringResource(R.string.section_mqtt_room),
         icon = Icons.Filled.CastConnected
     ) {
         OutlinedTextField(
@@ -522,17 +522,17 @@ private fun PeerRoomCard(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        val peerChipColor = when (signalingState) {
-            PeerSignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
-            PeerSignalingState.WAITING_TESLA, PeerSignalingState.NEGOTIATING -> MaterialTheme.colorScheme.tertiary
+        val topicChipColor = when (signalingState) {
+            SignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
+            SignalingState.WAITING_TESLA, SignalingState.NEGOTIATING -> MaterialTheme.colorScheme.tertiary
             else -> MaterialTheme.colorScheme.primary
         }
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.small,
-            color = peerChipColor.copy(alpha = 0.12f),
-            border = BorderStroke(1.dp, peerChipColor.copy(alpha = 0.38f))
+            color = topicChipColor.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, topicChipColor.copy(alpha = 0.38f))
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -540,16 +540,16 @@ private fun PeerRoomCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = stringResource(R.string.label_peer_id_prefix),
+                    text = stringResource(R.string.label_mqtt_topic_prefix),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = senderPeerId,
+                    text = "$mqttTopicPrefix/*",
                     fontFamily = JetBrainsMonoFontFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
-                    color = peerChipColor,
+                    color = topicChipColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -559,7 +559,7 @@ private fun PeerRoomCard(
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = stringResource(R.string.hint_peer_p2p),
+            text = stringResource(R.string.hint_mqtt_p2p),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
