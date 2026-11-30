@@ -302,13 +302,17 @@ private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
         "--"
     }
 
-    val shortState = when (telemetry.state) {
-        PeerSignalingState.IDLE -> "PRONTO"
-        PeerSignalingState.REGISTERING -> "PEERJS…"
-        PeerSignalingState.WAITING_TESLA -> "AGUARDA"
-        PeerSignalingState.NEGOTIATING -> "ICE…"
-        PeerSignalingState.CONNECTED -> "ONLINE"
-        PeerSignalingState.ERROR -> "ERRO"
+    val iceAccent = when (telemetry.iceState.lowercase()) {
+        "connected", "completed" -> MaterialTheme.colorScheme.secondary
+        "failed" -> MaterialTheme.colorScheme.error
+        "checking", "new", "waiting" -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val routeDisplay = if (telemetry.activeCodec != "--" && telemetry.iceRouteLabel != "--") {
+        "${telemetry.iceRouteLabel} · ${telemetry.activeCodec}"
+    } else {
+        telemetry.iceRouteLabel
     }
 
     Row(
@@ -318,37 +322,32 @@ private fun LiveTelemetryStrip(telemetry: StreamTelemetry) {
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         TelemetryMetricTile(
-            label = stringResource(R.string.metric_peer_state),
-            value = shortState,
-            accent = when (telemetry.state) {
-                PeerSignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
-                PeerSignalingState.ERROR -> MaterialTheme.colorScheme.error
-                PeerSignalingState.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
-                else -> MaterialTheme.colorScheme.tertiary
-            },
+            label = "ICE",
+            value = telemetry.iceState,
+            accent = iceAccent,
             modifier = Modifier.weight(1.05f)
         )
         TelemetryMetricTile(
             label = stringResource(R.string.metric_fps),
             value = "${telemetry.fps}",
             accent = if (telemetry.fps >= 45) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(0.85f)
+            modifier = Modifier.weight(0.75f)
         )
         TelemetryMetricTile(
             label = stringResource(R.string.metric_bitrate),
             value = bitrateText,
             accent = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1.15f)
+            modifier = Modifier.weight(1.05f)
         )
         TelemetryMetricTile(
             label = stringResource(R.string.metric_link),
-            value = telemetry.iceRouteLabel,
-            accent = if (telemetry.iceRouteLabel == "Wi-Fi P2P") {
-                MaterialTheme.colorScheme.secondary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
+            value = routeDisplay,
+            accent = when (telemetry.iceRouteLabel) {
+                "Wi-Fi P2P" -> MaterialTheme.colorScheme.secondary
+                "TURN 443" -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
-            modifier = Modifier.weight(1.05f)
+            modifier = Modifier.weight(1.25f)
         )
     }
 }

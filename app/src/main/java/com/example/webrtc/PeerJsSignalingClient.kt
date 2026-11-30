@@ -21,8 +21,10 @@ import org.webrtc.IceCandidate
 
 /**
  * Native PeerJS 1.5.x WebSocket signaling client connecting directly to 0.peerjs.com:443 (WSS).
- * Registers with peer ID `dexlink-sender-<PIN>` and negotiates WebRTC media offers, answers,
- * and ICE candidates with the Tesla Model 3 browser running peerjs@1.5.4 on GitHub Pages.
+ * Supports BOTH PeerJS DataConnection ("data") and MediaConnection ("media") signaling so:
+ * 1) Tesla opens a PeerJS DataConnection and sends `{ type: 'viewer-ready', viewerId }`
+ * 2) Android immediately initiates the WebRTC Media Offer carrying the 2K 60fps Samsung DeX VideoTrack
+ * 3) Trickle ICE candidates are routed independently by connectionId and payload type ("data" / "media").
  */
 class PeerJsSignalingClient(
     private val peerId: String,
@@ -31,12 +33,13 @@ class PeerJsSignalingClient(
 
     interface Listener {
         fun onRegistered(peerId: String)
-        fun onViewerKnock(viewerPeerId: String)
+        fun onIncomingDataOffer(viewerPeerId: String, connectionId: String, sdp: String)
         fun onIncomingMediaOffer(viewerPeerId: String, connectionId: String, sdp: String)
-        fun onRemoteAnswer(viewerPeerId: String, connectionId: String, sdp: String)
+        fun onRemoteAnswer(viewerPeerId: String, connectionId: String, payloadType: String, sdp: String)
         fun onRemoteCandidate(
             viewerPeerId: String,
             connectionId: String,
+            payloadType: String,
             candidate: String,
             sdpMid: String,
             sdpMLineIndex: Int
@@ -78,6 +81,30 @@ class PeerJsSignalingClient(
         webSocket = null
         scope.cancel()
         client.dispatcher.executorService.shutdown()
+    }
+
+    fun sendDataAnswer(
+        dstViewerId: String,
+        connectionId: String,
+        sdp: String
+    ) {
+        val msg = JSONObject()
+            .put("type", "ANSWER")
+            .put("dst", dstViewerId)
+            .put(
+                "payload",
+                JSONObject()
+                    .put("type", "data")
+                    .put("connectionId", connectionId)
+                    .put("browser", "Android-WebRTC")
+                    .put(
+                        "sdp",
+                        JSONObject()
+                            .put("type", "answer")
+                            .put("sdp", sdp)
+                    )
+            )
+        sendJson(msg)
     }
 
     fun sendMediaOffer(
@@ -141,6 +168,7 @@ class PeerJsSignalingClient(
     fun sendIceCandidate(
         dstViewerId: String,
         connectionId: String,
+        payloadType: String,
         candidate: IceCandidate
     ) {
         val msg = JSONObject()
@@ -149,7 +177,7 @@ class PeerJsSignalingClient(
             .put(
                 "payload",
                 JSONObject()
-                    .put("type", "media")
+                    .put("type", payloadType)
                     .put("connectionId", connectionId)
                     .put(
                         "candidate",
@@ -224,7 +252,6 @@ class PeerJsSignalingClient(
             when (type) {
                 "OPEN" -> listener.onRegistered(peerId)
                 "ID-TAKEN" -> {
-                    // Previous sender socket may still be expiring on 0.peerjs.com; retry shortly
                     listener.onSignalingDisconnected("ID $peerId em uso, a reconectar…")
                     webSocket?.close(1000, "Retry ID")
                     scheduleReconnect(2000L)
@@ -237,26 +264,27 @@ class PeerJsSignalingClient(
                     if (src.isBlank() || payload == null) return
                     val offerType = payload.optString("type")
                     val connectionId = payload.optString("connectionId")
+                    val sdp = payload.optJSONObject("sdp")?.optString("sdp").orEmpty()
+                    if (sdp.isBlank()) return
+
                     if (offerType == "data") {
-                        // Tesla browser knocked via peer.connect('dexlink-sender-<PIN>')
-                        listener.onViewerKnock(src)
+                        listener.onIncomingDataOffer(src, connectionId, sdp)
                     } else if (offerType == "media") {
-                        val sdp = payload.optJSONObject("sdp")?.optString("sdp").orEmpty()
-                        if (sdp.isNotBlank()) {
-                            listener.onIncomingMediaOffer(src, connectionId, sdp)
-                        }
+                        listener.onIncomingMediaOffer(src, connectionId, sdp)
                     }
                 }
                 "ANSWER" -> {
                     if (src.isBlank() || payload == null) return
+                    val payloadType = payload.optString("type", "media")
                     val connectionId = payload.optString("connectionId")
                     val sdp = payload.optJSONObject("sdp")?.optString("sdp").orEmpty()
                     if (sdp.isNotBlank()) {
-                        listener.onRemoteAnswer(src, connectionId, sdp)
+                        listener.onRemoteAnswer(src, connectionId, payloadType, sdp)
                     }
                 }
                 "CANDIDATE" -> {
                     if (src.isBlank() || payload == null) return
+                    val payloadType = payload.optString("type", "")
                     val connectionId = payload.optString("connectionId")
                     val candObj = payload.optJSONObject("candidate") ?: return
                     val candStr = candObj.optString("candidate")
@@ -264,6 +292,7 @@ class PeerJsSignalingClient(
                         listener.onRemoteCandidate(
                             viewerPeerId = src,
                             connectionId = connectionId,
+                            payloadType = payloadType,
                             candidate = candStr,
                             sdpMid = candObj.optString("sdpMid", "0"),
                             sdpMLineIndex = candObj.optInt("sdpMLineIndex", 0)

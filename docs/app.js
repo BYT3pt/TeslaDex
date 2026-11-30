@@ -3,8 +3,35 @@
 (() => {
   const PIN_REGEX = /^[0-9]{4}$/;
   const HUD_HIDE_DELAY_MS = 5000;
-  const KNOCK_RETRY_MS = 3000;
+  const CONNECT_RETRY_MS = 10000;
+  const ICE_DISCONNECT_GRACE_MS = 5000;
   const STORAGE_PIN_KEY = 'dexlink_webrtc_pin';
+
+  // STUN + Free OpenRelay / Metered TURN (UDP + TCP 80/443 + TLS 443) for Hotspot CGNAT traversal
+  const ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    {
+      urls: 'turn:global.relay.metered.ca:80',
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    },
+    {
+      urls: 'turn:global.relay.metered.ca:443',
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    },
+    {
+      urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
+    }
+  ];
 
   const hiddenVideo = document.getElementById('hiddenStreamVideo');
   const canvas = document.getElementById('dexCanvas');
@@ -23,10 +50,12 @@
   const waitingOverlay = document.getElementById('waitingOverlay');
   const waitingPinText = document.getElementById('waitingPinText');
   const waitingSubtext = document.getElementById('waitingSubtext');
+  const waitingIceDiag = document.getElementById('waitingIceDiag');
 
   const hud = document.getElementById('hud');
   const hudStatusDot = document.getElementById('hudStatusDot');
   const hudStatusText = document.getElementById('hudStatusText');
+  const hudIceState = document.getElementById('hudIceState');
   const hudFps = document.getElementById('hudFps');
   const hudResWrap = document.getElementById('hudResWrap');
   const hudResolution = document.getElementById('hudResolution');
@@ -35,12 +64,13 @@
   const hudDisconnectBtn = document.getElementById('hudDisconnectBtn');
 
   let peer = null;
+  let dataConn = null;
   let activeCall = null;
-  let knockConn = null;
   let activePin = '';
   let intentionallyDisconnected = true;
-  let knockTimer = null;
+  let retryTimer = null;
   let reconnectTimer = null;
+  let disconnectGraceTimer = null;
   let hudHideTimer = null;
   let wakeLockSentinel = null;
 
@@ -71,6 +101,12 @@
     hasLiveVideo = false;
     lastVideoWidth = 0;
     lastVideoHeight = 0;
+  }
+
+  function updateIceDiag(iceState, detail) {
+    const text = detail ? `ICE: ${iceState} (${detail})` : `ICE: ${iceState}`;
+    hudIceState.textContent = text;
+    waitingIceDiag.textContent = text;
   }
 
   // Continuous 60fps Canvas draw loop reading from offscreen hidden <video>
@@ -114,7 +150,7 @@
       if (!hasLiveVideo) {
         hasLiveVideo = true;
         waitingOverlay.classList.add('hidden');
-        setHudState('live', 'P2P EM DIRETO');
+        setHudState('live', 'EM DIRETO');
         scheduleHudAutoHide();
       }
     }
@@ -230,20 +266,22 @@
   }
 
   function clearTimers() {
-    clearTimeout(knockTimer);
-    knockTimer = null;
+    clearTimeout(retryTimer);
+    retryTimer = null;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+    clearTimeout(disconnectGraceTimer);
+    disconnectGraceTimer = null;
   }
 
-  function cleanupCall() {
-    if (knockConn) {
+  function cleanupConnections() {
+    if (dataConn) {
       try {
-        knockConn.close();
+        dataConn.close();
       } catch (_) {
         // Ignore
       }
-      knockConn = null;
+      dataConn = null;
     }
     if (activeCall) {
       try {
@@ -265,47 +303,107 @@
     return `dexlink-sender-${activePin}`;
   }
 
-  function knockSender() {
+  // Step 1 (Reversed Flow): Tesla ONLY opens a DataConnection and sends { type: 'viewer-ready', viewerId }
+  // Android S26 Ultra then initiates the WebRTC media Offer carrying the Samsung DeX VideoTrack.
+  function connectDataChannelToSender() {
     if (intentionallyDisconnected || !peer || peer.destroyed || peer.disconnected) return;
     if (activeCall && hasLiveVideo) return;
 
     const targetId = senderPeerId();
-    waitingSubtext.textContent = `A ligar a ${targetId}…`;
-    setHudState('wait', 'A PROCURAR DEX');
+    waitingSubtext.textContent = `A abrir canal de controlo com ${targetId}…`;
+    setHudState('wait', 'A LIGAR DEX');
+    updateIceDiag('checking', 'controlo');
 
-    // Send a lightweight PeerJS data knock so Android S26 Ultra immediately calls us with its 2K VideoTrack
     try {
-      if (knockConn) {
-        knockConn.close();
+      if (dataConn) {
+        dataConn.close();
       }
-      knockConn = peer.connect(targetId, { reliable: false });
-      knockConn.on('error', () => {
-        scheduleKnockRetry();
+      const conn = peer.connect(targetId, {
+        serialization: 'json',
+        reliable: true
+      });
+      dataConn = conn;
+
+      if (conn.peerConnection) {
+        conn.peerConnection.addEventListener('iceconnectionstatechange', () => {
+          if (!activeCall && conn.peerConnection) {
+            updateIceDiag(conn.peerConnection.iceConnectionState, 'controlo');
+          }
+        });
+      }
+
+      conn.on('open', () => {
+        if (intentionallyDisconnected || dataConn !== conn) return;
+        waitingSubtext.textContent = 'Galaxy S26 Ultra pronto! A pedir stream 2K…';
+        updateIceDiag('connected', 'controlo');
+        conn.send({
+          type: 'viewer-ready',
+          viewerId: peer.id
+        });
+      });
+
+      conn.on('error', () => {
+        if (intentionallyDisconnected || dataConn !== conn) return;
+        updateIceDiag('failed', 'controlo');
+        scheduleRetry();
+      });
+
+      conn.on('close', () => {
+        if (!intentionallyDisconnected && !activeCall && dataConn === conn) {
+          scheduleRetry();
+        }
       });
     } catch (_) {
-      // Ignore transient signaling race
+      scheduleRetry();
     }
 
-    scheduleKnockRetry();
+    scheduleRetry();
   }
 
-  function scheduleKnockRetry() {
-    clearTimeout(knockTimer);
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
     if (intentionallyDisconnected || (activeCall && hasLiveVideo)) return;
-    knockTimer = setTimeout(() => {
+    retryTimer = setTimeout(() => {
       if (!intentionallyDisconnected && !(activeCall && hasLiveVideo)) {
-        knockSender();
+        connectDataChannelToSender();
       }
-    }, KNOCK_RETRY_MS);
+    }, CONNECT_RETRY_MS);
   }
 
+  async function detectActiveIceRoute(pc) {
+    try {
+      const stats = await pc.getStats();
+      let selectedPair = null;
+      const locals = new Map();
+
+      stats.forEach((stat) => {
+        if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.nominated) {
+          selectedPair = stat;
+        } else if (stat.type === 'local-candidate') {
+          locals.set(stat.id, stat.candidateType);
+        }
+      });
+
+      if (selectedPair) {
+        const localType = locals.get(selectedPair.localCandidateId);
+        if (localType === 'host') return 'Wi-Fi P2P';
+        if (localType === 'relay') return 'TURN 443';
+        if (localType === 'srflx' || localType === 'prflx') return 'STUN P2P';
+      }
+    } catch (_) {
+      // Ignore
+    }
+    return '';
+  }
+
+  // Step 2: Receive media Offer initiated by Android S26 Ultra and answer recvonly (zero camera/mic)
   function attachIncomingCall(call) {
     if (intentionallyDisconnected) {
       call.close();
       return;
     }
 
-    clearTimeout(knockTimer);
+    clearTimeout(retryTimer);
     if (activeCall && activeCall !== call) {
       try {
         activeCall.close();
@@ -313,20 +411,13 @@
         // Ignore
       }
     }
-    if (knockConn) {
-      try {
-        knockConn.close();
-      } catch (_) {
-        // Ignore
-      }
-      knockConn = null;
-    }
 
     activeCall = call;
-    setHudState('wait', 'A NEGOCIAR P2P');
-    waitingSubtext.textContent = 'Galaxy S26 Ultra encontrado! A estabelecer WebRTC P2P…';
+    setHudState('wait', 'A NEGOCIAR VÍDEO');
+    waitingSubtext.textContent = 'Oferta 2K recebida do S26 Ultra. A estabelecer WebRTC…';
+    updateIceDiag('checking', 'vídeo');
 
-    // Answer recvonly (no local camera/mic needed in Tesla browser)
+    // Answer without local media stream (recvonly)
     call.answer();
 
     call.on('stream', (remoteStream) => {
@@ -335,20 +426,45 @@
       const playPromise = hiddenVideo.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // Autoplay is permitted because video is muted; retry silently on next interaction
+          // Muted autoplay is allowed; retries on interaction if paused
         });
       }
-      clearTimeout(knockTimer);
+      clearTimeout(retryTimer);
     });
 
     if (call.peerConnection) {
-      call.peerConnection.addEventListener('iceconnectionstatechange', () => {
-        const iceState = call.peerConnection ? call.peerConnection.iceConnectionState : 'closed';
+      const pc = call.peerConnection;
+      pc.addEventListener('iceconnectionstatechange', async () => {
+        const iceState = pc.iceConnectionState;
         if (iceState === 'connected' || iceState === 'completed') {
-          setHudState('live', 'P2P EM DIRETO');
-        } else if (iceState === 'disconnected' || iceState === 'failed' || iceState === 'closed') {
+          clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = null;
+          const route = await detectActiveIceRoute(pc);
+          updateIceDiag(iceState, route || 'vídeo');
+          setHudState('live', route ? `EM DIRETO · ${route}` : 'EM DIRETO');
+        } else if (iceState === 'checking' || iceState === 'new') {
+          updateIceDiag(iceState, 'vídeo');
+          setHudState('wait', 'ICE CHECKING');
+        } else if (iceState === 'failed') {
+          clearTimeout(disconnectGraceTimer);
+          updateIceDiag('failed', 'vídeo');
           if (!intentionallyDisconnected && activeCall === call) {
-            handleStreamLost('Ligação P2P interrompida. A reconectar…');
+            handleStreamLost('Falha ICE (failed). A tentar novamente via TURN 443…');
+          }
+        } else if (iceState === 'disconnected') {
+          updateIceDiag('disconnected', 'vídeo');
+          setHudState('wait', 'A RECUPERAR');
+          clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = setTimeout(() => {
+            if (!intentionallyDisconnected && activeCall === call && pc.iceConnectionState === 'disconnected') {
+              handleStreamLost('Ligação WebRTC interrompida. A reconectar…');
+            }
+          }, ICE_DISCONNECT_GRACE_MS);
+        } else if (iceState === 'closed') {
+          clearTimeout(disconnectGraceTimer);
+          updateIceDiag('closed', 'vídeo');
+          if (!intentionallyDisconnected && activeCall === call) {
+            handleStreamLost('Ligação WebRTC encerrada. A reconectar…');
           }
         }
       });
@@ -356,32 +472,33 @@
 
     call.on('close', () => {
       if (!intentionallyDisconnected && activeCall === call) {
-        handleStreamLost('Transmissão parada no telemóvel. A aguardar retoma…');
+        handleStreamLost('Transmissão encerrada no telemóvel. A aguardar retoma…');
       }
     });
 
-    call.on('error', () => {
+    call.on('error', (err) => {
       if (!intentionallyDisconnected && activeCall === call) {
+        updateIceDiag('failed', err && err.type ? err.type : 'erro');
         handleStreamLost('Erro WebRTC. A reconectar automaticamente…');
       }
     });
   }
 
   function handleStreamLost(message) {
-    cleanupCall();
+    cleanupConnections();
     clearCanvas();
     waitingOverlay.classList.remove('hidden');
     waitingSubtext.textContent = message;
     setHudState('wait', 'A RECONECTAR');
     hudFps.textContent = '0 FPS';
     revealHud();
-    scheduleKnockRetry();
+    scheduleRetry();
   }
 
   function initPeerSession() {
     if (intentionallyDisconnected) return;
     clearTimers();
-    cleanupCall();
+    cleanupConnections();
 
     if (peer) {
       try {
@@ -393,7 +510,7 @@
     }
 
     if (typeof window.Peer !== 'function') {
-      disconnectToPinScreen('PeerJS não carregou. Verifique a ligação à internet inicial.');
+      disconnectToPinScreen('PeerJS não carregou. Verifique a ligação inicial à internet.');
       return;
     }
 
@@ -401,7 +518,8 @@
     const viewerId = `dexlink-viewer-${activePin}-${suffix}`;
 
     setHudState('wait', 'A LIGAR PEERJS');
-    waitingSubtext.textContent = 'A registar no servidor de sinalização PeerJS…';
+    waitingSubtext.textContent = 'A registar no servidor PeerJS (0.peerjs.com)…';
+    updateIceDiag('new', '');
 
     peer = new window.Peer(viewerId, {
       host: '0.peerjs.com',
@@ -410,16 +528,14 @@
       secure: true,
       debug: 0,
       config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' }
-        ]
+        iceServers: ICE_SERVERS,
+        iceCandidatePoolSize: 4
       }
     });
 
     peer.on('open', () => {
       if (intentionallyDisconnected) return;
-      knockSender();
+      connectDataChannelToSender();
     });
 
     peer.on('call', (incomingCall) => {
@@ -429,6 +545,7 @@
     peer.on('disconnected', () => {
       if (intentionallyDisconnected || !peer || peer.destroyed) return;
       setHudState('offline', 'A RECONECTAR');
+      updateIceDiag('disconnected', 'peerjs');
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {
         if (!intentionallyDisconnected && peer && !peer.destroyed) {
@@ -446,9 +563,11 @@
       if (err && err.type === 'peer-unavailable') {
         waitingSubtext.textContent = `A aguardar início na app DeXLink (${senderPeerId()})…`;
         setHudState('wait', 'AGUARDAR DEX');
-        scheduleKnockRetry();
+        updateIceDiag('waiting', 'sender offline');
+        scheduleRetry();
         return;
       }
+      updateIceDiag('failed', err && err.type ? err.type : 'peerjs');
       setHudState('offline', 'A RECONECTAR');
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(initPeerSession, 3000);
@@ -482,7 +601,7 @@
     intentionallyDisconnected = true;
     clearTimers();
     clearTimeout(hudHideTimer);
-    cleanupCall();
+    cleanupConnections();
 
     if (peer) {
       try {

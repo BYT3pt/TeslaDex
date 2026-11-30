@@ -54,7 +54,9 @@ data class StreamTelemetry(
     val peerId: String = "dexlink-sender-1234",
     val fps: Int = 0,
     val bitrateMbps: Float = 0f,
+    val iceState: String = "idle",
     val iceRouteLabel: String = "--",
+    val activeCodec: String = "--",
     val activeDisplayId: Int? = null,
     val activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K,
     val errorMessage: String? = null

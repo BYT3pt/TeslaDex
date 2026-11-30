@@ -21,11 +21,12 @@
   <!-- Full-viewport 2K 60fps Canvas -->
   <canvas id="dexCanvas" aria-label="Ecrã Samsung DeX em direto"></canvas>
 
-  <!-- Standby overlay while waiting for S26 Ultra PeerJS stream -->
+  <!-- Standby overlay with live ICE diagnostic status -->
   <div id="waitingOverlay" class="waiting-overlay hidden" role="status" aria-live="polite">
     <div class="waiting-pulse"></div>
     <p class="waiting-title">Sala <span id="waitingPinText">1234</span></p>
     <p id="waitingSubtext" class="waiting-sub">A procurar Galaxy S26 Ultra (dexlink-sender-1234)…</p>
+    <p id="waitingIceDiag" class="waiting-diag">ICE: new</p>
   </div>
 
   <!-- Minimalist 4-digit PIN entry overlay -->
@@ -33,10 +34,10 @@
     <section class="connect-card" aria-labelledby="connectTitle">
       <div class="brand-row">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-label">DEXLINK · WEBRTC P2P 2K</span>
+        <span class="brand-label">DEXLINK · WEBRTC P2P + TURN 443</span>
       </div>
       <h1 id="connectTitle" class="connect-title">Monitor Samsung DeX</h1>
-      <p class="connect-desc">Introduza o PIN de 4 dígitos configurado no Galaxy S26 Ultra para ligar em P2P direto.</p>
+      <p class="connect-desc">Introduza o PIN de 4 dígitos configurado no Galaxy S26 Ultra para ligar ao monitor DeX.</p>
 
       <form id="connectForm" class="connect-form" autocomplete="off">
         <label for="roomPinInput" class="sr-only">PIN da Sala (4 dígitos)</label>
@@ -76,6 +77,8 @@
     <div class="hud-metrics">
       <span id="hudStatusDot" class="status-dot status-wait" aria-hidden="true"></span>
       <span id="hudStatusText" class="hud-state">A LIGAR</span>
+      <span class="hud-sep">|</span>
+      <span id="hudIceState" class="hud-mono">ICE: new</span>
       <span class="hud-sep">|</span>
       <span id="hudFps" class="hud-mono">0 FPS</span>
       <span id="hudResWrap" class="hud-res-wrap hidden">

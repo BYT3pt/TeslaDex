@@ -137,35 +137,40 @@ class ScreenCaptureService : Service() {
                 displayId = displayId,
                 projectionResultCode = resultCode,
                 projectionResultData = resultData,
-                onStateChanged = { newState, error ->
+                onStateChanged = { newState, iceState, error ->
                     _telemetry.update { current ->
                         current.copy(
                             state = newState,
+                            iceState = iceState ?: current.iceState,
                             errorMessage = error
                         )
                     }
                     val statusMsg = when (newState) {
                         PeerSignalingState.REGISTERING -> "A ligar ao servidor PeerJS…"
                         PeerSignalingState.WAITING_TESLA -> "A aguardar Tesla · PIN $roomPin"
-                        PeerSignalingState.NEGOTIATING -> "Tesla detetado · A negociar P2P…"
-                        PeerSignalingState.CONNECTED -> "Tesla Conectado · ${resolution.shortLabel} WebRTC P2P"
+                        PeerSignalingState.NEGOTIATING -> "A negociar WebRTC (ICE: ${iceState ?: "checking"})…"
+                        PeerSignalingState.CONNECTED -> "Tesla Conectado · ${resolution.shortLabel} WebRTC"
                         PeerSignalingState.ERROR -> error ?: "Erro WebRTC"
                         PeerSignalingState.IDLE -> "Parado"
                     }
                     updateNotification(statusMsg)
+                },
+                onIceStateChanged = { ice ->
+                    _telemetry.update { it.copy(iceState = ice) }
                 },
                 onStatsUpdated = { stats ->
                     _telemetry.update { current ->
                         current.copy(
                             fps = stats.fps,
                             bitrateMbps = stats.bitrateMbps,
-                            iceRouteLabel = stats.iceRouteLabel
+                            iceRouteLabel = stats.iceRouteLabel,
+                            activeCodec = stats.activeCodec
                         )
                     }
                     if (_telemetry.value.state == PeerSignalingState.CONNECTED) {
                         val mbpsText = String.format(Locale.US, "%.1f", stats.bitrateMbps)
                         updateNotification(
-                            "Tesla Conectado · ${resolution.shortLabel} · ${stats.fps} FPS · $mbpsText Mbps (${stats.iceRouteLabel})"
+                            "Tesla Conectado · ${stats.activeCodec} · ${stats.fps} FPS · $mbpsText Mbps (${stats.iceRouteLabel})"
                         )
                     }
                 },
