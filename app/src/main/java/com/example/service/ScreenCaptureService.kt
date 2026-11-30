@@ -17,6 +17,7 @@ import com.example.R
 import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
 import com.example.model.StreamTelemetry
+import com.example.shizuku.ShizukuDisplayManager
 import com.example.webrtc.DexWebRtcPublisher
 import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -194,6 +195,9 @@ class ScreenCaptureService : Service() {
         publisher?.stop()
         publisher = null
 
+        // Automatically remove simulated overlay display via Shizuku to shut down DeX cleanly
+        ShizukuDisplayManager.disableVirtualDisplayAsync()
+
         _telemetry.update { prev ->
             StreamTelemetry(
                 state = if (prev.state == PeerSignalingState.ERROR) PeerSignalingState.ERROR else PeerSignalingState.IDLE,
@@ -264,6 +268,7 @@ class ScreenCaptureService : Service() {
     override fun onDestroy() {
         publisher?.stop()
         publisher = null
+        ShizukuDisplayManager.disableVirtualDisplayAsync()
         super.onDestroy()
     }
 }

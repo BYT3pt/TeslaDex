@@ -29,15 +29,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DesktopWindows
-import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.Key
@@ -45,6 +46,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +80,7 @@ import com.example.model.DisplayOption
 import com.example.model.PeerSignalingState
 import com.example.model.ResolutionPreset
 import com.example.model.StreamTelemetry
+import com.example.shizuku.ShizukuStatus
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
 
@@ -89,10 +92,12 @@ fun DexStreamScreen(
     onDisplaySelect: (DisplayOption) -> Unit,
     onAllowPrimaryToggle: (Boolean) -> Unit,
     onRefreshDisplays: () -> Unit,
+    onShizukuBadgeClick: () -> Unit,
     onStartStreaming: () -> Unit,
     onStopStreaming: () -> Unit
 ) {
     val isActive = uiState.telemetry.isActive
+    val controlsEnabled = !isActive && !uiState.isPreparingVirtualDisplay
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -100,8 +105,10 @@ fun DexStreamScreen(
         bottomBar = {
             StreamActionBottomBar(
                 isStreaming = isActive,
+                isPreparing = uiState.isPreparingVirtualDisplay,
                 canStart = uiState.canStartStreaming,
                 selectedDisplayId = uiState.effectiveSelectedDisplayId,
+                shizukuActive = uiState.shizukuStatus == ShizukuStatus.ACTIVE,
                 resolution = uiState.settings.resolution,
                 onStartClick = onStartStreaming,
                 onStopClick = onStopStreaming
@@ -122,7 +129,11 @@ fun DexStreamScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 item(key = "hero") {
-                    CockpitHeroCard(telemetry = uiState.telemetry)
+                    CockpitHeroCard(
+                        telemetry = uiState.telemetry,
+                        shizukuStatus = uiState.shizukuStatus,
+                        onShizukuBadgeClick = onShizukuBadgeClick
+                    )
                 }
 
                 item(key = "telemetry") {
@@ -141,7 +152,7 @@ fun DexStreamScreen(
                         senderPeerId = uiState.settings.senderPeerId,
                         isPinValid = uiState.isPinValid,
                         signalingState = uiState.telemetry.state,
-                        enabled = !isActive,
+                        enabled = controlsEnabled,
                         onRoomPinChange = onRoomPinChange
                     )
                 }
@@ -151,8 +162,9 @@ fun DexStreamScreen(
                         displays = uiState.displays,
                         selectedDisplayId = uiState.effectiveSelectedDisplayId,
                         hasSecondaryDexDisplay = uiState.hasSecondaryDexDisplay,
+                        shizukuStatus = uiState.shizukuStatus,
                         allowPrimaryForTest = uiState.settings.allowPrimaryForTest,
-                        enabled = !isActive,
+                        enabled = controlsEnabled,
                         onDisplaySelect = onDisplaySelect,
                         onAllowPrimaryToggle = onAllowPrimaryToggle,
                         onRefreshDisplays = onRefreshDisplays
@@ -162,7 +174,7 @@ fun DexStreamScreen(
                 item(key = "video_profile") {
                     VideoProfileCard(
                         selectedResolution = uiState.settings.resolution,
-                        enabled = !isActive,
+                        enabled = controlsEnabled,
                         onResolutionSelect = onResolutionSelect
                     )
                 }
@@ -176,7 +188,11 @@ fun DexStreamScreen(
 }
 
 @Composable
-private fun CockpitHeroCard(telemetry: StreamTelemetry) {
+private fun CockpitHeroCard(
+    telemetry: StreamTelemetry,
+    shizukuStatus: ShizukuStatus,
+    onShizukuBadgeClick: () -> Unit
+) {
     val statusColor by animateColorAsState(
         targetValue = when (telemetry.state) {
             PeerSignalingState.CONNECTED -> MaterialTheme.colorScheme.secondary
@@ -208,7 +224,7 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(172.dp)
+                .height(178.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.img_cockpit_hero_1796030495121),
@@ -224,7 +240,7 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
                             colorStops = arrayOf(
                                 0.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.94f),
                                 0.58f to MaterialTheme.colorScheme.background.copy(alpha = 0.72f),
-                                1.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.25f)
+                                1.0f to MaterialTheme.colorScheme.background.copy(alpha = 0.28f)
                             )
                         )
                     )
@@ -232,7 +248,7 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(20.dp),
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
@@ -259,16 +275,16 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
                             Text(
                                 text = statusText,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = statusColor
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
 
-                    Icon(
-                        imageVector = Icons.Filled.DirectionsCar,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
-                        modifier = Modifier.size(22.dp)
+                    ShizukuStatusBadge(
+                        status = shizukuStatus,
+                        onClick = onShizukuBadgeClick
                     )
                 }
 
@@ -289,6 +305,69 @@ private fun CockpitHeroCard(telemetry: StreamTelemetry) {
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShizukuStatusBadge(
+    status: ShizukuStatus,
+    onClick: () -> Unit
+) {
+    val badgeColor by animateColorAsState(
+        targetValue = when (status) {
+            ShizukuStatus.ACTIVE -> MaterialTheme.colorScheme.secondary
+            ShizukuStatus.UNAUTHORIZED -> MaterialTheme.colorScheme.tertiary
+            ShizukuStatus.NOT_RUNNING -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = spring(),
+        label = "shizuku_badge_color"
+    )
+
+    val label = when (status) {
+        ShizukuStatus.ACTIVE -> stringResource(R.string.shizuku_status_active)
+        ShizukuStatus.UNAUTHORIZED -> stringResource(R.string.shizuku_status_authorize)
+        ShizukuStatus.NOT_RUNNING -> stringResource(R.string.shizuku_status_offline)
+    }
+
+    val icon = when (status) {
+        ShizukuStatus.ACTIVE -> Icons.Filled.Bolt
+        ShizukuStatus.UNAUTHORIZED -> Icons.Filled.Security
+        ShizukuStatus.NOT_RUNNING -> Icons.Filled.Security
+    }
+
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .testTag("shizuku_status_badge"),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.background.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = stringResource(R.string.cd_shizuku_badge),
+                    tint = badgeColor,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -513,6 +592,7 @@ private fun DisplaySelectorCard(
     displays: List<DisplayOption>,
     selectedDisplayId: Int?,
     hasSecondaryDexDisplay: Boolean,
+    shizukuStatus: ShizukuStatus,
     allowPrimaryForTest: Boolean,
     enabled: Boolean,
     onDisplaySelect: (DisplayOption) -> Unit,
@@ -538,18 +618,38 @@ private fun DisplaySelectorCard(
         }
     ) {
         AnimatedVisibility(visible = !hasSecondaryDexDisplay) {
+            val isOneClickReady = shizukuStatus == ShizukuStatus.ACTIVE
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp),
                 shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f))
+                color = if (isOneClickReady) {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                } else {
+                    MaterialTheme.colorScheme.tertiaryContainer
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isOneClickReady) {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)
+                    }
+                )
             ) {
                 Text(
-                    text = stringResource(R.string.dex_safety_banner),
+                    text = if (isOneClickReady) {
+                        stringResource(R.string.dex_oneclick_ready_banner)
+                    } else {
+                        stringResource(R.string.dex_safety_banner)
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    color = if (isOneClickReady) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    },
                     modifier = Modifier.padding(12.dp)
                 )
             }
@@ -829,8 +929,10 @@ private fun SectionCard(
 @Composable
 private fun StreamActionBottomBar(
     isStreaming: Boolean,
+    isPreparing: Boolean,
     canStart: Boolean,
     selectedDisplayId: Int?,
+    shizukuActive: Boolean,
     resolution: ResolutionPreset,
     onStartClick: () -> Unit,
     onStopClick: () -> Unit
@@ -875,18 +977,31 @@ private fun StreamActionBottomBar(
                     .height(56.dp)
                     .testTag("stream_toggle_button")
             ) {
-                Icon(
-                    imageVector = if (isStreaming) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                    contentDescription = stringResource(R.string.cd_stream_action),
-                    modifier = Modifier.size(22.dp)
-                )
+                if (isPreparing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isStreaming) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                        contentDescription = stringResource(R.string.cd_stream_action),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = if (isStreaming) {
-                        stringResource(R.string.action_stop_stream)
-                    } else {
-                        val suffix = selectedDisplayId?.let { " · ID $it · ${resolution.shortLabel}" } ?: ""
-                        stringResource(R.string.action_start_stream) + suffix
+                    text = when {
+                        isStreaming -> stringResource(R.string.action_stop_stream)
+                        isPreparing -> stringResource(R.string.action_preparing_dex)
+                        selectedDisplayId != null -> {
+                            stringResource(R.string.action_start_stream) + " · ID $selectedDisplayId · ${resolution.shortLabel}"
+                        }
+                        shizukuActive -> {
+                            stringResource(R.string.action_start_stream) + " · Auto ${resolution.shortLabel}"
+                        }
+                        else -> stringResource(R.string.action_start_stream)
                     },
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,

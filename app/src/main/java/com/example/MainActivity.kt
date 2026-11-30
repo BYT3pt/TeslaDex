@@ -18,6 +18,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -30,6 +33,12 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: DexStreamViewModel by viewModels()
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshShizukuStatus()
+        viewModel.refreshDisplays()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -40,13 +49,19 @@ class MainActivity : ComponentActivity() {
         setContent {
             DexLinkTheme {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                var pendingDisplayId by remember { mutableStateOf<Int?>(null) }
+                var pendingCreatedVirtualDisplay by remember { mutableStateOf(false) }
 
                 val projectionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult()
                 ) { result ->
                     val data = result.data
-                    val displayId = uiState.effectiveSelectedDisplayId
-                    if (result.resultCode == Activity.RESULT_OK && data != null && displayId != null) {
+                    val targetDisplayId = pendingDisplayId ?: uiState.effectiveSelectedDisplayId
+                    val createdByOneClick = pendingCreatedVirtualDisplay
+                    pendingDisplayId = null
+                    pendingCreatedVirtualDisplay = false
+
+                    if (result.resultCode == Activity.RESULT_OK && data != null && targetDisplayId != null) {
                         viewModel.reportValidationError(null)
                         val serviceIntent = ScreenCaptureService.createStartIntent(
                             context = this,
@@ -54,57 +69,62 @@ class MainActivity : ComponentActivity() {
                             resultData = data,
                             roomPin = uiState.settings.roomPin,
                             resolution = uiState.settings.resolution,
-                            displayId = displayId
+                            displayId = targetDisplayId
                         )
                         ContextCompat.startForegroundService(this, serviceIntent)
                     } else {
+                        if (createdByOneClick) {
+                            viewModel.cleanupVirtualDisplayIfNeeded()
+                        }
                         viewModel.reportValidationError(getString(R.string.error_projection_denied))
                     }
                 }
 
-                val launchMediaProjectionConsent: () -> Unit = {
-                    val selectedDisplayId = uiState.effectiveSelectedDisplayId
-                    if (selectedDisplayId == null || !uiState.isSelectedDisplayAllowed) {
-                        viewModel.reportValidationError(getString(R.string.error_primary_blocked))
-                    } else if (!uiState.isPinValid) {
-                        viewModel.reportValidationError(getString(R.string.error_invalid_pin))
-                    } else {
-                        val projectionManager =
-                            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                        val captureIntent =
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                projectionManager.createScreenCaptureIntent(
-                                    MediaProjectionConfig.createConfigForUserChoice()
-                                )
-                            } else {
-                                projectionManager.createScreenCaptureIntent()
-                            }
+                val launchMediaProjectionForDisplay: (Int, Boolean) -> Unit = { displayId, createdVirtualDisplay ->
+                    pendingDisplayId = displayId
+                    pendingCreatedVirtualDisplay = createdVirtualDisplay
 
-                        val options: ActivityOptionsCompat? =
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                                selectedDisplayId != Display.DEFAULT_DISPLAY
-                            ) {
-                                try {
-                                    ActivityOptionsCompat.makeBasic().setLaunchDisplayId(selectedDisplayId)
-                                } catch (_: Throwable) {
-                                    null
-                                }
-                            } else {
+                    val projectionManager =
+                        getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    val captureIntent =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            projectionManager.createScreenCaptureIntent(
+                                MediaProjectionConfig.createConfigForUserChoice()
+                            )
+                        } else {
+                            projectionManager.createScreenCaptureIntent()
+                        }
+
+                    val options: ActivityOptionsCompat? =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            displayId != Display.DEFAULT_DISPLAY
+                        ) {
+                            try {
+                                ActivityOptionsCompat.makeBasic().setLaunchDisplayId(displayId)
+                            } catch (_: Throwable) {
                                 null
                             }
-
-                        try {
-                            projectionLauncher.launch(captureIntent, options)
-                        } catch (_: Throwable) {
-                            projectionLauncher.launch(captureIntent)
+                        } else {
+                            null
                         }
+
+                    try {
+                        projectionLauncher.launch(captureIntent, options)
+                    } catch (_: Throwable) {
+                        projectionLauncher.launch(captureIntent)
+                    }
+                }
+
+                val triggerOneClickStart: () -> Unit = {
+                    viewModel.prepareOneClickStart { resolvedDisplayId, createdVirtualDisplay ->
+                        launchMediaProjectionForDisplay(resolvedDisplayId, createdVirtualDisplay)
                     }
                 }
 
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { _ ->
-                    launchMediaProjectionConsent()
+                    triggerOneClickStart()
                 }
 
                 DexStreamScreen(
@@ -114,6 +134,7 @@ class MainActivity : ComponentActivity() {
                     onDisplaySelect = viewModel::selectDisplay,
                     onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
                     onRefreshDisplays = viewModel::refreshDisplays,
+                    onShizukuBadgeClick = { viewModel.handleShizukuBadgeClick(this) },
                     onStartStreaming = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             ContextCompat.checkSelfPermission(
@@ -123,11 +144,12 @@ class MainActivity : ComponentActivity() {
                         ) {
                             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
-                            launchMediaProjectionConsent()
+                            triggerOneClickStart()
                         }
                     },
                     onStopStreaming = {
                         startService(ScreenCaptureService.createStopIntent(this))
+                        viewModel.cleanupVirtualDisplayIfNeeded()
                     }
                 )
             }

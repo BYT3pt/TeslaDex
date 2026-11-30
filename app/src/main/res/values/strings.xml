@@ -44,4 +44,13 @@
     <string name="cd_refresh_displays">Detetar ecrãs ligados novamente</string>
     <string name="cd_display_icon">Ícone de monitor</string>
     <string name="cd_stream_action">Controlar transmissão WebRTC</string>
+    <string name="shizuku_status_active">Shizuku Ativo</string>
+    <string name="shizuku_status_authorize">Autorizar Shizuku</string>
+    <string name="shizuku_status_offline">Shizuku Offline</string>
+    <string name="cd_shizuku_badge">Estado do serviço Shizuku</string>
+    <string name="dex_oneclick_ready_banner">Modo One-Click Shizuku pronto: carregue em Iniciar para criar automaticamente o ecrã virtual DeX e limpar ao parar.</string>
+    <string name="action_preparing_dex">A ativar Samsung DeX…</string>
+    <string name="error_shizuku_not_running">Serviço Shizuku inativo. Inicie o Shizuku ou use um adaptador HDMI / ecrã manual.</string>
+    <string name="error_shizuku_command_failed">Falha ao executar comando Shizuku para criar ecrã virtual.</string>
+    <string name="error_virtual_display_timeout">O Samsung DeX não criou o ecrã secundário a tempo. Verifique as permissões do Shizuku.</string>
 </resources>

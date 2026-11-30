@@ -7,9 +7,12 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Display
 import com.example.model.DisplayOption
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 /**
@@ -25,9 +28,9 @@ class DisplayMonitor(context: Context) {
     val displays: StateFlow<List<DisplayOption>> = _displays.asStateFlow()
 
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(displayId: Int) = refresh()
-        override fun onDisplayRemoved(displayId: Int) = refresh()
-        override fun onDisplayChanged(displayId: Int) = refresh()
+        override fun onDisplayAdded(displayId: Int) { refresh() }
+        override fun onDisplayRemoved(displayId: Int) { refresh() }
+        override fun onDisplayChanged(displayId: Int) { refresh() }
     }
 
     private var registered = false
@@ -47,7 +50,7 @@ class DisplayMonitor(context: Context) {
         }
     }
 
-    fun refresh() {
+    fun refresh(): List<DisplayOption> {
         val activeDisplays = displayManager.displays
             .map { display -> toDisplayOption(display) }
             // Prioritize Samsung DeX / secondary displays above the phone's primary display
@@ -56,6 +59,53 @@ class DisplayMonitor(context: Context) {
                     .thenBy { it.displayId }
             )
         _displays.value = activeDisplays
+        return activeDisplays
+    }
+
+    /**
+     * Listens for DisplayManager.DisplayListener.onDisplayAdded (plus a 1000ms settle window)
+     * until Samsung DeX registers a secondary Display (displayId > 0).
+     */
+    suspend fun awaitSecondaryDisplay(
+        triggerAction: suspend () -> Boolean,
+        settleDelayMs: Long = 1000L,
+        timeoutMs: Long = 6000L
+    ): DisplayOption? {
+        val addedDisplayId = CompletableDeferred<Int>()
+        val tempListener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                if (displayId > Display.DEFAULT_DISPLAY && !addedDisplayId.isCompleted) {
+                    addedDisplayId.complete(displayId)
+                }
+            }
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) = Unit
+        }
+
+        displayManager.registerDisplayListener(tempListener, Handler(Looper.getMainLooper()))
+        return try {
+            val commandOk = triggerAction()
+            if (!commandOk) return null
+
+            // Wait for onDisplayAdded or timeout, then ensure Samsung DeX finishes attaching
+            val detectedId = withTimeoutOrNull(timeoutMs) {
+                addedDisplayId.await()
+            }
+
+            // Allow Samsung DeX virtual display surface to stabilize (~1000ms)
+            delay(settleDelayMs)
+            val refreshed = refresh()
+
+            if (detectedId != null) {
+                refreshed.firstOrNull { it.displayId == detectedId }
+                    ?: refreshed.firstOrNull { it.isDexCandidate }
+            } else {
+                refreshed.firstOrNull { it.isDexCandidate }
+            }
+        } finally {
+            displayManager.unregisterDisplayListener(tempListener)
+        }
     }
 
     private fun toDisplayOption(display: Display): DisplayOption {
