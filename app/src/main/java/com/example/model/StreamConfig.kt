@@ -3,10 +3,24 @@ package com.example.model
 enum class ResolutionPreset(
     val width: Int,
     val height: Int,
+    val targetFps: Int,
+    val maxBitrateBps: Int,
     val shortLabel: String
 ) {
-    FHD_1080P(width = 1920, height = 1080, shortLabel = "1080p"),
-    QHD_2K(width = 2560, height = 1440, shortLabel = "2K");
+    FHD_1080P(
+        width = 1920,
+        height = 1080,
+        targetFps = 60,
+        maxBitrateBps = 12_000_000,
+        shortLabel = "1080p"
+    ),
+    QHD_2K(
+        width = 2560,
+        height = 1440,
+        targetFps = 60,
+        maxBitrateBps = 20_000_000,
+        shortLabel = "2K"
+    );
 
     companion object {
         fun fromName(value: String?): ResolutionPreset {
@@ -26,50 +40,38 @@ data class DisplayOption(
     val isDexCandidate: Boolean
 )
 
-data class HotspotNetworkInfo(
-    val ipv4Address: String? = null,
-    val interfaceName: String? = null,
-    val isHotspotInterface: Boolean = false
-) {
-    val httpUrl: String?
-        get() = ipv4Address?.let { "http://$it:8080" }
-
-    val httpsNipIoUrl: String?
-        get() = ipv4Address?.let { ip ->
-            val dashed = ip.replace('.', '-')
-            "https://$dashed.nip.io:8443"
-        }
-}
-
-enum class ServerState {
+enum class PeerSignalingState {
     IDLE,
-    STARTING,
-    RUNNING,
+    REGISTERING,
+    WAITING_TESLA,
+    NEGOTIATING,
+    CONNECTED,
     ERROR
 }
 
 data class StreamTelemetry(
-    val state: ServerState = ServerState.IDLE,
+    val state: PeerSignalingState = PeerSignalingState.IDLE,
+    val peerId: String = "dexlink-sender-1234",
     val fps: Int = 0,
-    val droppedFrames: Long = 0L,
-    val sentFrames: Long = 0L,
-    val throughputMBps: Float = 0f,
-    val viewerCount: Int = 0,
-    val httpPort: Int = 8080,
-    val httpsPort: Int? = null,
+    val bitrateMbps: Float = 0f,
+    val iceRouteLabel: String = "--",
     val activeDisplayId: Int? = null,
     val activeResolution: ResolutionPreset = ResolutionPreset.QHD_2K,
-    val activeQuality: Int = 75,
     val errorMessage: String? = null
 ) {
     val isActive: Boolean
-        get() = state == ServerState.STARTING || state == ServerState.RUNNING
+        get() = state == PeerSignalingState.REGISTERING ||
+            state == PeerSignalingState.WAITING_TESLA ||
+            state == PeerSignalingState.NEGOTIATING ||
+            state == PeerSignalingState.CONNECTED
 }
 
 data class StreamSettings(
-    val roomPin: String = "",
+    val roomPin: String = "1234",
     val resolution: ResolutionPreset = ResolutionPreset.QHD_2K,
-    val jpegQuality: Int = 75,
     val selectedDisplayId: Int = -1,
     val allowPrimaryForTest: Boolean = false
-)
+) {
+    val senderPeerId: String
+        get() = "dexlink-sender-${roomPin.ifBlank { "1234" }}"
+}

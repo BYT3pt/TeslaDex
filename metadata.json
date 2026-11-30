@@ -1,6 +1,6 @@
 {
   "name": "DeXLink",
-  "description": "100% local 2K 60fps Samsung DeX streamer to Tesla Model 3 browser over Wi-Fi Hotspot with embedded Ktor HTTP/WebSocket server.",
+  "description": "2K 60fps Samsung DeX streamer to Tesla Model 3 browser via GitHub Pages HTTPS and WebRTC P2P (PeerJS).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

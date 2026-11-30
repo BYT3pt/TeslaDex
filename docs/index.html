@@ -4,43 +4,55 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#000000" />
-  <title>DeXLink Local · Monitor Tesla</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <title>DeXLink · WebRTC P2P Monitor</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
-  <!-- Full-viewport 2K 60fps Canvas (Zero <video> tags for Tesla browser compatibility in Drive) -->
+  <!-- Hidden offscreen WebRTC video sink (never visible, rendered strictly via Canvas for Tesla Drive mode) -->
+  <video
+    id="hiddenStreamVideo"
+    muted
+    playsinline
+    autoplay
+    style="display:none; width:1px; height:1px;"
+  ></video>
+
+  <!-- Full-viewport 2K 60fps Canvas -->
   <canvas id="dexCanvas" aria-label="Ecrã Samsung DeX em direto"></canvas>
 
-  <!-- Standby state while connected and waiting for first frame -->
+  <!-- Standby overlay while waiting for S26 Ultra PeerJS stream -->
   <div id="waitingOverlay" class="waiting-overlay hidden" role="status" aria-live="polite">
     <div class="waiting-pulse"></div>
-    <p class="waiting-title">Ligado ao Galaxy S26 Ultra</p>
-    <p id="waitingSubtext" class="waiting-sub">A aguardar frames 2K do Samsung DeX na rede local…</p>
+    <p class="waiting-title">Sala <span id="waitingPinText">1234</span></p>
+    <p id="waitingSubtext" class="waiting-sub">A procurar Galaxy S26 Ultra (dexlink-sender-1234)…</p>
   </div>
 
-  <!-- Ultra-clean connect / optional PIN screen -->
-  <main id="connectOverlay" class="connect-overlay hidden">
+  <!-- Minimalist 4-digit PIN entry overlay -->
+  <main id="connectOverlay" class="connect-overlay">
     <section class="connect-card" aria-labelledby="connectTitle">
       <div class="brand-row">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-label">DEXLINK · HOTSPOT LOCAL 2K</span>
+        <span class="brand-label">DEXLINK · WEBRTC P2P 2K</span>
       </div>
       <h1 id="connectTitle" class="connect-title">Monitor Samsung DeX</h1>
-      <p id="connectDesc" class="connect-desc">Ligação direta ao Galaxy S26 Ultra sem internet.</p>
+      <p class="connect-desc">Introduza o PIN de 4 dígitos configurado no Galaxy S26 Ultra para ligar em P2P direto.</p>
 
       <form id="connectForm" class="connect-form" autocomplete="off">
-        <div id="pinFieldGroup" class="pin-group">
-          <label for="roomPinInput" class="sr-only">PIN de Acesso (Opcional)</label>
-          <input
-            id="roomPinInput"
-            name="roomPin"
-            type="tel"
-            inputmode="numeric"
-            maxlength="8"
-            placeholder="PIN (opcional)"
-            autofocus
-          />
-        </div>
+        <label for="roomPinInput" class="sr-only">PIN da Sala (4 dígitos)</label>
+        <input
+          id="roomPinInput"
+          name="roomPin"
+          type="tel"
+          inputmode="numeric"
+          pattern="[0-9]{4}"
+          minlength="4"
+          maxlength="4"
+          value="1234"
+          placeholder="1234"
+          required
+          autofocus
+        />
         <p id="connectError" class="connect-error hidden" role="alert"></p>
 
         <button id="connectButton" type="submit" class="btn-primary">
@@ -60,14 +72,12 @@
   </main>
 
   <!-- Discrete top-right HUD (auto-hides after 5s without interaction) -->
-  <aside id="hud" class="hud hidden" aria-label="Telemetria de transmissão local">
+  <aside id="hud" class="hud hidden" aria-label="Telemetria WebRTC">
     <div class="hud-metrics">
       <span id="hudStatusDot" class="status-dot status-wait" aria-hidden="true"></span>
       <span id="hudStatusText" class="hud-state">A LIGAR</span>
       <span class="hud-sep">|</span>
       <span id="hudFps" class="hud-mono">0 FPS</span>
-      <span class="hud-sep">|</span>
-      <span id="hudLatency" class="hud-mono">-- ms</span>
       <span id="hudResWrap" class="hud-res-wrap hidden">
         <span class="hud-sep">|</span>
         <span id="hudResolution" class="hud-mono">--</span>
@@ -86,6 +96,6 @@
     </div>
   </aside>
 
-  <script src="/app.js" defer></script>
+  <script src="./app.js" defer></script>
 </body>
 </html>

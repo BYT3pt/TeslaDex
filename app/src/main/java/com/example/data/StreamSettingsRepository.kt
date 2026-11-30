@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.dexLinkDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "dexlink_local_settings"
+    name = "dexlink_webrtc_settings"
 )
 
 class StreamSettingsRepository(private val context: Context) {
@@ -22,32 +22,26 @@ class StreamSettingsRepository(private val context: Context) {
     private object Keys {
         val ROOM_PIN = stringPreferencesKey("room_pin")
         val RESOLUTION = stringPreferencesKey("resolution")
-        val JPEG_QUALITY = intPreferencesKey("jpeg_quality")
         val SELECTED_DISPLAY_ID = intPreferencesKey("selected_display_id")
         val ALLOW_PRIMARY_TEST = booleanPreferencesKey("allow_primary_test")
     }
 
     val settingsFlow: Flow<StreamSettings> = context.dexLinkDataStore.data.map { prefs ->
         StreamSettings(
-            roomPin = prefs[Keys.ROOM_PIN] ?: "",
+            roomPin = prefs[Keys.ROOM_PIN] ?: "1234",
             resolution = ResolutionPreset.fromName(prefs[Keys.RESOLUTION]),
-            jpegQuality = (prefs[Keys.JPEG_QUALITY] ?: 75).coerceIn(60, 90),
             selectedDisplayId = prefs[Keys.SELECTED_DISPLAY_ID] ?: -1,
             allowPrimaryForTest = prefs[Keys.ALLOW_PRIMARY_TEST] ?: false
         )
     }
 
     suspend fun saveRoomPin(pin: String) {
-        val cleaned = pin.filter(Char::isDigit).take(8)
+        val cleaned = pin.filter(Char::isDigit).take(4)
         context.dexLinkDataStore.edit { it[Keys.ROOM_PIN] = cleaned }
     }
 
     suspend fun saveResolution(resolution: ResolutionPreset) {
         context.dexLinkDataStore.edit { it[Keys.RESOLUTION] = resolution.name }
-    }
-
-    suspend fun saveJpegQuality(quality: Int) {
-        context.dexLinkDataStore.edit { it[Keys.JPEG_QUALITY] = quality.coerceIn(60, 90) }
     }
 
     suspend fun saveSelectedDisplayId(displayId: Int) {

@@ -54,7 +54,6 @@ class MainActivity : ComponentActivity() {
                             resultData = data,
                             roomPin = uiState.settings.roomPin,
                             resolution = uiState.settings.resolution,
-                            jpegQuality = uiState.settings.jpegQuality,
                             displayId = displayId
                         )
                         ContextCompat.startForegroundService(this, serviceIntent)
@@ -112,11 +111,9 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     onRoomPinChange = viewModel::updateRoomPin,
                     onResolutionSelect = viewModel::selectResolution,
-                    onJpegQualityChange = viewModel::updateJpegQuality,
                     onDisplaySelect = viewModel::selectDisplay,
                     onAllowPrimaryToggle = viewModel::setAllowPrimaryForTest,
                     onRefreshDisplays = viewModel::refreshDisplays,
-                    onRefreshNetwork = viewModel::refreshNetwork,
                     onStartStreaming = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                             ContextCompat.checkSelfPermission(

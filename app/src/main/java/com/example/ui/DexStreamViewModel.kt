@@ -5,10 +5,8 @@ import android.view.Display
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.DisplayMonitor
-import com.example.data.HotspotNetworkMonitor
 import com.example.data.StreamSettingsRepository
 import com.example.model.DisplayOption
-import com.example.model.HotspotNetworkInfo
 import com.example.model.ResolutionPreset
 import com.example.model.StreamSettings
 import com.example.model.StreamTelemetry
@@ -22,16 +20,14 @@ import kotlinx.coroutines.launch
 
 data class DexStreamUiState(
     val settings: StreamSettings = StreamSettings(),
-    val networkInfo: HotspotNetworkInfo = HotspotNetworkInfo(),
     val displays: List<DisplayOption> = emptyList(),
     val effectiveSelectedDisplayId: Int? = null,
     val hasSecondaryDexDisplay: Boolean = false,
     val telemetry: StreamTelemetry = StreamTelemetry(),
     val validationError: String? = null
 ) {
-    // PIN is optional: empty means direct immediate connection; otherwise 4 to 8 digits
     val isPinValid: Boolean
-        get() = settings.roomPin.isEmpty() || settings.roomPin.matches(Regex("^[0-9]{4,8}$"))
+        get() = settings.roomPin.matches(Regex("^[0-9]{4}$"))
 
     val isSelectedDisplayAllowed: Boolean
         get() {
@@ -40,7 +36,7 @@ data class DexStreamUiState(
             return option.isDexCandidate || settings.allowPrimaryForTest
         }
 
-    val canStartServer: Boolean
+    val canStartStreaming: Boolean
         get() = !telemetry.isActive && isPinValid && isSelectedDisplayAllowed
 }
 
@@ -48,21 +44,18 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val settingsRepository = StreamSettingsRepository(application)
     private val displayMonitor = DisplayMonitor(application)
-    private val networkMonitor = HotspotNetworkMonitor(application)
     private val transientError = MutableStateFlow<String?>(null)
 
     init {
         displayMonitor.start()
-        networkMonitor.start()
     }
 
     val uiState: StateFlow<DexStreamUiState> = combine(
         settingsRepository.settingsFlow,
-        networkMonitor.networkInfo,
         displayMonitor.displays,
         ScreenCaptureService.telemetry,
         transientError
-    ) { settings, networkInfo, displays, telemetry, error ->
+    ) { settings, displays, telemetry, error ->
         val secondaryDisplays = displays.filter { it.isDexCandidate }
         val hasSecondary = secondaryDisplays.isNotEmpty()
 
@@ -76,7 +69,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
 
         DexStreamUiState(
             settings = settings,
-            networkInfo = networkInfo,
             displays = displays,
             effectiveSelectedDisplayId = resolvedDisplayId,
             hasSecondaryDexDisplay = hasSecondary,
@@ -99,17 +91,6 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
     fun selectResolution(preset: ResolutionPreset) {
         viewModelScope.launch {
             settingsRepository.saveResolution(preset)
-        }
-    }
-
-    fun updateJpegQuality(quality: Int) {
-        val clamped = quality.coerceIn(60, 90)
-        viewModelScope.launch {
-            settingsRepository.saveJpegQuality(clamped)
-        }
-        if (uiState.value.telemetry.isActive) {
-            val ctx = getApplication<Application>()
-            ctx.startService(ScreenCaptureService.createUpdateQualityIntent(ctx, clamped))
         }
     }
 
@@ -138,17 +119,12 @@ class DexStreamViewModel(application: Application) : AndroidViewModel(applicatio
         displayMonitor.refresh()
     }
 
-    fun refreshNetwork() {
-        networkMonitor.refresh()
-    }
-
     fun reportValidationError(message: String?) {
         transientError.value = message
     }
 
     override fun onCleared() {
         displayMonitor.stop()
-        networkMonitor.stop()
         super.onCleared()
     }
 }
