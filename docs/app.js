@@ -3,13 +3,13 @@
 (() => {
   const PIN_REGEX = /^[0-9]{4}$/;
   const HUD_HIDE_DELAY_MS = 5000;
-  const HANDSHAKE_RETRY_MS = 9000;
-  const ICE_DISCONNECT_GRACE_MS = 5000;
+  const RECONNECT_INTERVAL_MS = 3000;
+  const HEARTBEAT_INTERVAL_MS = 10000;
   const STORAGE_PIN_KEY = 'dexlink_webrtc_pin';
   const DEXLINK_SIGNAL_TYPE = 'dexlink-signal';
   const DEXLINK_SIGNAL_CONN_ID = 'dexlink-sig';
 
-  // Multi-STUN defaults (expired static openrelayproject TURN removed; dynamic TURN synced live from Android sender-config)
+  // Multi-STUN defaults (dynamic TURN synced automatically from Android sender-config)
   const DEFAULT_STUN_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -53,7 +53,7 @@
   let activeSessionId = '';
   let syncedIceServers = DEFAULT_STUN_SERVERS;
   let configSyncedForSession = false;
-  let offerHandledForSession = false;
+  let lastHandledOfferSeq = 0;
   let remoteDescSet = false;
   let pendingIceCandidates = [];
   let seenRemoteCandidates = new Set();
@@ -66,6 +66,7 @@
   let retryTimer = null;
   let reconnectTimer = null;
   let disconnectGraceTimer = null;
+  let heartbeatTimer = null;
   let hudHideTimer = null;
   let wakeLockSentinel = null;
 
@@ -133,7 +134,6 @@
     lastVideoHeight = 0;
   }
 
-  // Continuous 60fps Canvas draw loop reading from offscreen hidden <video>
   function renderLoop(now) {
     if (
       !intentionallyDisconnected &&
@@ -296,13 +296,33 @@
     reconnectTimer = null;
     clearTimeout(disconnectGraceTimer);
     disconnectGraceTimer = null;
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+
+  function startSocketHeartbeat() {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      if (intentionallyDisconnected) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+        return;
+      }
+      if (peer && !peer.destroyed && !peer.disconnected && peer.socket && typeof peer.socket.send === 'function') {
+        try {
+          peer.socket.send({ type: 'HEARTBEAT' });
+        } catch (_) {
+          schedulePeerSessionReconnect();
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
   }
 
   function closeMediaPeerConnection() {
     remoteDescSet = false;
     pendingIceCandidates = [];
     seenRemoteCandidates = new Set();
-    offerHandledForSession = false;
+    lastHandledOfferSeq = 0;
     localCandidateCounts = { host: 0, srflx: 0, relay: 0 };
 
     if (mediaPc) {
@@ -345,11 +365,6 @@
     return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  /**
-   * Sends a JSON control/WebRTC signal to Android via BOTH:
-   * 1) Open PeerJS DataConnection (`dataConn.send`) when available
-   * 2) PeerJS WSS TCP 443 socket (`peer.socket.send`) so signaling & TURN config sync survive CGNAT
-   */
   function sendSignalToSender(signal) {
     if (intentionallyDisconnected || !peer || peer.destroyed) return;
 
@@ -373,33 +388,37 @@
           }
         });
       } catch (_) {
-        // Ignore socket send error
+        schedulePeerSessionReconnect();
       }
     }
   }
 
   function startHandshakeToSender() {
-    if (intentionallyDisconnected || !peer || peer.destroyed || peer.disconnected) return;
-    if (hasLiveVideo) return;
+    if (intentionallyDisconnected) return;
+    if (!peer || peer.destroyed || peer.disconnected) {
+      schedulePeerSessionReconnect();
+      return;
+    }
+    if (hasLiveVideo && mediaPc && (mediaPc.iceConnectionState === 'connected' || mediaPc.iceConnectionState === 'completed')) {
+      return;
+    }
 
     closeMediaPeerConnection();
     activeSessionId = createSessionId();
     configSyncedForSession = false;
-    offerHandledForSession = false;
+    lastHandledOfferSeq = 0;
 
     const targetId = senderPeerId();
-    waitingSubtext.textContent = `A sincronizar TURN e vídeo com ${targetId}…`;
+    waitingSubtext.textContent = `A ligar ao Galaxy S26 Ultra (PIN ${activePin})…`;
     setHudState('wait', 'A LIGAR DEX');
     updateIceDiag('new', 'handshake');
 
-    // Path 1: Immediate viewer-ready over PeerJS WSS TCP 443 (works even under strict CGNAT)
     sendSignalToSender({
       type: 'viewer-ready',
       viewerId: peer.id,
       sessionId: activeSessionId
     });
 
-    // Path 2: Also open PeerJS DataConnection for direct low-latency JSON data signaling
     try {
       if (dataConn) {
         dataConn.close();
@@ -432,17 +451,50 @@
       // WSS TCP 443 path remains active
     }
 
-    scheduleRetry();
+    scheduleHandshakeRetry();
   }
 
-  function scheduleRetry() {
+  function scheduleHandshakeRetry(delayMs = RECONNECT_INTERVAL_MS) {
     clearTimeout(retryTimer);
-    if (intentionallyDisconnected || hasLiveVideo) return;
+    if (intentionallyDisconnected) return;
+    if (hasLiveVideo && mediaPc && (mediaPc.iceConnectionState === 'connected' || mediaPc.iceConnectionState === 'completed')) {
+      return;
+    }
     retryTimer = setTimeout(() => {
-      if (!intentionallyDisconnected && !hasLiveVideo) {
+      if (intentionallyDisconnected) return;
+      if (!peer || peer.destroyed || peer.disconnected) {
+        initPeerSession();
+        return;
+      }
+      if (!hasLiveVideo) {
+        // Give active ICE checking one extra cycle before forcing a new session
+        if (mediaPc && mediaPc.iceConnectionState === 'checking' && configSyncedForSession) {
+          scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
+          return;
+        }
         startHandshakeToSender();
       }
-    }, HANDSHAKE_RETRY_MS);
+    }, delayMs);
+  }
+
+  function schedulePeerSessionReconnect() {
+    if (intentionallyDisconnected) return;
+    clearTimeout(reconnectTimer);
+    setHudState('offline', 'A RECONECTAR');
+    waitingSubtext.textContent = `Ligação PeerJS perdida. A reconectar ao PIN ${activePin} em 3s…`;
+    reconnectTimer = setTimeout(() => {
+      if (intentionallyDisconnected) return;
+      if (peer && !peer.destroyed && peer.disconnected) {
+        try {
+          peer.reconnect();
+          scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
+          return;
+        } catch (_) {
+          // Fall through to full re-init with same PIN
+        }
+      }
+      initPeerSession();
+    }, RECONNECT_INTERVAL_MS);
   }
 
   async function detectActiveIceRoute(pc) {
@@ -471,10 +523,6 @@
     return '';
   }
 
-  /**
-   * Step 2: Receive `sender-config` with Android's live STUN + Metered/Manual TURN iceServers,
-   * create our native RTCPeerConnection with those exact credentials, and acknowledge readiness.
-   */
   function handleSenderConfig(msg) {
     const sessionId = msg.sessionId || activeSessionId;
     if (sessionId !== activeSessionId) return;
@@ -522,7 +570,7 @@
       const playPromise = hiddenVideo.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // Muted autoplay is allowed; resumes automatically on interaction if needed
+          // Muted autoplay resumes automatically
         });
       }
       clearTimeout(retryTimer);
@@ -565,33 +613,37 @@
       } else if (iceState === 'failed') {
         clearTimeout(disconnectGraceTimer);
         updateIceDiag('failed', turnNote);
-        handleStreamLost('Falha ICE (failed). Verifique credenciais TURN na app Android. A tentar novamente…');
+        handleStreamLost(`ICE falhou. A reconectar automaticamente ao PIN ${activePin}…`);
       } else if (iceState === 'disconnected') {
         updateIceDiag('disconnected', turnNote);
-        setHudState('wait', 'A RECUPERAR');
+        setHudState('wait', 'A RECONECTAR');
         clearTimeout(disconnectGraceTimer);
         disconnectGraceTimer = setTimeout(() => {
           if (!intentionallyDisconnected && mediaPc === pc && pc.iceConnectionState === 'disconnected') {
-            handleStreamLost('Ligação WebRTC interrompida. A reconectar…');
+            handleStreamLost(`ICE desconectado. A reconectar ao PIN ${activePin}…`);
           }
-        }, ICE_DISCONNECT_GRACE_MS);
+        }, RECONNECT_INTERVAL_MS);
       } else if (iceState === 'closed') {
         clearTimeout(disconnectGraceTimer);
         updateIceDiag('closed', turnNote);
-        handleStreamLost('Transmissão encerrada. A reconectar…');
+        handleStreamLost(`Ligação encerrada. A reconectar ao PIN ${activePin}…`);
       }
     };
   }
 
   /**
-   * Step 3: Apply Android's SDP Offer, flush queued `pendingIceCandidates` strictly AFTER
-   * `setRemoteDescription` resolves, and send SDP Answer back to Android.
+   * Handles both initial SDP Offers and in-place ICE-restart SDP Offers from Android,
+   * flushing queued `pendingIceCandidates` strictly AFTER `setRemoteDescription` resolves.
    */
   async function handleIncomingOffer(msg) {
     const sessionId = msg.sessionId || activeSessionId;
     if (sessionId !== activeSessionId || !msg.sdp) return;
-    if (offerHandledForSession) return;
-    offerHandledForSession = true;
+
+    const offerSeq = Number(msg.offerSeq || 1);
+    const isIceRestart = Boolean(msg.iceRestart);
+    if (!isIceRestart && offerSeq <= lastHandledOfferSeq) return;
+    if (isIceRestart && offerSeq <= lastHandledOfferSeq) return;
+    lastHandledOfferSeq = offerSeq;
 
     if (!mediaPc) {
       createMediaPeerConnection(sessionId, syncedIceServers, 'WebRTC');
@@ -599,14 +651,19 @@
     const pc = mediaPc;
     if (!pc) return;
 
-    waitingSubtext.textContent = 'Oferta 2K recebida. A negociar candidatos ICE…';
-    updateIceDiag('checking', lastIceDetail);
+    if (isIceRestart) {
+      clearTimeout(disconnectGraceTimer);
+      setHudState('wait', 'ICE RESTART');
+      updateIceDiag('checking', 'restart');
+    } else {
+      waitingSubtext.textContent = 'Oferta 2K recebida. A negociar candidatos ICE…';
+      updateIceDiag('checking', lastIceDetail);
+    }
 
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
       remoteDescSet = true;
 
-      // Flush any Trickle ICE candidates queued while remoteDescription was null
       const queued = pendingIceCandidates.slice();
       pendingIceCandidates = [];
       for (const candidateInit of queued) {
@@ -623,17 +680,14 @@
       sendSignalToSender({
         type: 'sdp-answer',
         sessionId,
+        offerSeq,
         sdp: answer.sdp
       });
     } catch (_) {
-      handleStreamLost('Erro ao negociar SDP com o telemóvel. A tentar novamente…');
+      handleStreamLost(`Erro SDP. A reconectar ao PIN ${activePin}…`);
     }
   }
 
-  /**
-   * Queues incoming remote Trickle ICE candidates while `remoteDescription == null`
-   * and applies them strictly after `setRemoteDescription` completes.
-   */
   async function handleIncomingRemoteIceCandidate(msg) {
     const sessionId = msg.sessionId || activeSessionId;
     if (sessionId !== activeSessionId || !msg.candidate || !msg.candidate.candidate) return;
@@ -676,6 +730,7 @@
   }
 
   function handleStreamLost(message) {
+    if (intentionallyDisconnected) return;
     cleanupConnections();
     clearCanvas();
     waitingOverlay.classList.remove('hidden');
@@ -683,7 +738,7 @@
     setHudState('wait', 'A RECONECTAR');
     hudFps.textContent = '0 FPS';
     revealHud();
-    scheduleRetry();
+    scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
   }
 
   function initPeerSession() {
@@ -701,7 +756,10 @@
     }
 
     if (typeof window.Peer !== 'function') {
-      disconnectToPinScreen('PeerJS não carregou. Verifique a ligação inicial à internet.');
+      waitingOverlay.classList.remove('hidden');
+      waitingSubtext.textContent = 'A aguardar ligação à internet para carregar PeerJS…';
+      setHudState('offline', 'OFFLINE');
+      reconnectTimer = setTimeout(initPeerSession, RECONNECT_INTERVAL_MS);
       return;
     }
 
@@ -709,7 +767,7 @@
     const viewerId = `dexlink-viewer-${activePin}-${suffix}`;
 
     setHudState('wait', 'A LIGAR PEERJS');
-    waitingSubtext.textContent = 'A registar no servidor PeerJS (0.peerjs.com)…';
+    waitingSubtext.textContent = `A ligar ao servidor PeerJS (PIN ${activePin})…`;
     updateIceDiag('new', '');
 
     peer = new window.Peer(viewerId, {
@@ -724,7 +782,6 @@
       }
     });
 
-    // Listen directly to PeerJS WSS TCP 443 for CGNAT-proof DeXLink signaling & TURN config sync
     if (peer.socket && typeof peer.socket.on === 'function') {
       peer.socket.on('message', (rawMsg) => {
         if (
@@ -741,38 +798,33 @@
 
     peer.on('open', () => {
       if (intentionallyDisconnected) return;
+      startSocketHeartbeat();
       startHandshakeToSender();
     });
 
     peer.on('disconnected', () => {
-      if (intentionallyDisconnected || !peer || peer.destroyed) return;
-      setHudState('offline', 'A RECONECTAR');
+      if (intentionallyDisconnected) return;
       updateIceDiag('disconnected', 'peerjs');
-      clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(() => {
-        if (!intentionallyDisconnected && peer && !peer.destroyed) {
-          try {
-            peer.reconnect();
-          } catch (_) {
-            initPeerSession();
-          }
-        }
-      }, 2000);
+      schedulePeerSessionReconnect();
+    });
+
+    peer.on('close', () => {
+      if (intentionallyDisconnected) return;
+      updateIceDiag('closed', 'peerjs');
+      schedulePeerSessionReconnect();
     });
 
     peer.on('error', (err) => {
       if (intentionallyDisconnected) return;
       if (err && err.type === 'peer-unavailable') {
-        waitingSubtext.textContent = `A aguardar início na app DeXLink (${senderPeerId()})…`;
+        waitingSubtext.textContent = `A aguardar app DeXLink (PIN ${activePin})… nova tentativa em 3s`;
         setHudState('wait', 'AGUARDAR DEX');
         updateIceDiag('waiting', 'sender offline');
-        scheduleRetry();
+        scheduleHandshakeRetry(RECONNECT_INTERVAL_MS);
         return;
       }
       updateIceDiag('failed', err && err.type ? err.type : 'peerjs');
-      setHudState('offline', 'A RECONECTAR');
-      clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(initPeerSession, 3000);
+      schedulePeerSessionReconnect();
     });
   }
 
@@ -866,8 +918,23 @@
 
   document.addEventListener('fullscreenchange', updateToolButtonStates);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !intentionallyDisconnected && !wakeLockSentinel) {
-      requestWakeLock();
+    if (document.visibilityState === 'visible' && !intentionallyDisconnected) {
+      if (!wakeLockSentinel) {
+        requestWakeLock();
+      }
+      if (!peer || peer.destroyed || peer.disconnected) {
+        initPeerSession();
+      }
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (!intentionallyDisconnected) {
+      if (!peer || peer.destroyed || peer.disconnected) {
+        initPeerSession();
+      } else if (!hasLiveVideo) {
+        startHandshakeToSender();
+      }
     }
   });
 

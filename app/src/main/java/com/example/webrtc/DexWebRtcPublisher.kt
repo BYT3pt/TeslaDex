@@ -49,16 +49,15 @@ data class WebRtcStatsSnapshot(
 )
 
 /**
- * Hardware-accelerated Android WebRTC P2P + Dynamic TURN publisher.
+ * Hardware-accelerated Android WebRTC P2P + Dynamic TURN publisher running strictly inside
+ * ScreenCaptureService (ForegroundService) so UI changes (Touchpad / rotation) never drop the link.
  *
- * Bulletproof Signaling & Trickle ICE Flow:
- * 1) Resolves STUN (Google x2 + Cloudflare) + dynamic Metered.ca API / Manual TURN servers.
- * 2) Listens for Tesla `viewer-ready` over BOTH PeerJS DataConnection AND PeerJS WSS TCP 443.
- * 3) Syncs the exact resolved `iceServers` to Tesla via `sender-config` so Tesla needs zero code edits.
- * 4) Upon `viewer-config-ack`, creates `mediaPeerConnection` (H.264/VP8 2K 60fps SEND_ONLY) and sends `sdp-offer`.
- * 5) Exchanges Trickle ICE candidates (`candidate`, `sdpMid`, `sdpMLineIndex`) immediately and strictly
- *    buffers remote candidates in `pendingIceCandidates` until `setRemoteDescription` completes.
- * 6) Tracks live generated ICE candidate types (`host`, `srflx`, `relay`) for real-time TURN diagnostics.
+ * Self-Healing Auto-Reconnect:
+ * - PeerJS WebSocket maintains a 10s ping + HEARTBEAT keep-alive on the exact same PIN.
+ * - On `ICE: DISCONNECTED`, waits a short 2.5s self-heal window, then triggers `restartIce()`
+ *   with an in-place ICE-restart SDP Offer (`IceRestart = true`).
+ * - On `ICE: FAILED` (or if `restartIce()` does not recover), refreshes TURN credentials,
+ *   ensures PeerJS signaling is alive, and re-offers automatically without changing the PIN.
  */
 class DexWebRtcPublisher(
     private val context: Context,
@@ -77,6 +76,8 @@ class DexWebRtcPublisher(
 
     companion object {
         private val factoryInitialized = AtomicBoolean(false)
+        private const val ICE_DISCONNECT_RESTART_DELAY_MS = 2_500L
+        private const val ICE_RESTART_TIMEOUT_MS = 6_000L
 
         private fun ensureFactoryInitialized(context: Context) {
             if (factoryInitialized.compareAndSet(false, true)) {
@@ -132,7 +133,7 @@ class DexWebRtcPublisher(
     private var dataRemoteDescSet: Boolean = false
     private val pendingDataCandidates = CopyOnWriteArrayList<IceCandidate>()
 
-    // Media PeerConnection state (with strict pendingIceCandidates queue until setRemoteDescription)
+    // Media PeerConnection state (strict pendingIceCandidates queue + offerSeq for ICE restart)
     private val mediaIceLock = Any()
     @Volatile
     private var mediaPeerConnection: PeerConnection? = null
@@ -142,10 +143,12 @@ class DexWebRtcPublisher(
     private var activeMediaSessionId: String? = null
     @Volatile
     private var mediaRemoteDescSet: Boolean = false
+    private val offerSequence = AtomicInteger(0)
+    @Volatile
+    private var lastAnsweredOfferSeq: Int = 0
     private val pendingIceCandidates = mutableListOf<IceCandidate>()
     private val seenRemoteCandidateKeys = Collections.synchronizedSet(HashSet<String>())
     private val offeredSessionIds = Collections.synchronizedSet(HashSet<String>())
-    private val answeredSessionIds = Collections.synchronizedSet(HashSet<String>())
 
     // Live generated ICE candidate counters for diagnostics
     private val hostCount = AtomicInteger(0)
@@ -153,6 +156,7 @@ class DexWebRtcPublisher(
     private val relayCount = AtomicInteger(0)
 
     private var statsJob: Job? = null
+    private var iceRecoveryJob: Job? = null
     private var lastBytesSent: Long = 0L
     private var lastStatsTimestampMs: Long = 0L
 
@@ -236,7 +240,6 @@ class DexWebRtcPublisher(
     }
 
     override fun onIncomingMediaOffer(viewerPeerId: String, connectionId: String, sdp: String) {
-        // Reversed protocol: Android initiates media Offer after syncing TURN config via sender-config
         if (isDisposed.get()) return
         scope.launch {
             handleViewerReady(viewerPeerId, sessionId = connectionId.ifBlank { "legacy-$viewerPeerId" })
@@ -251,7 +254,7 @@ class DexWebRtcPublisher(
     ) {
         if (isDisposed.get()) return
         if (viewerPeerId == activeMediaViewerId) {
-            handleRemoteSdpAnswer(activeMediaSessionId.orEmpty(), sdp)
+            handleRemoteSdpAnswer(activeMediaSessionId.orEmpty(), offerSequence.get(), sdp)
         }
     }
 
@@ -300,7 +303,7 @@ class DexWebRtcPublisher(
     override fun onSignalingDisconnected(reason: String?) {
         if (isDisposed.get()) return
         if (mediaPeerConnection == null) {
-            onStateChanged(PeerSignalingState.REGISTERING, "disconnected", reason)
+            onStateChanged(PeerSignalingState.REGISTERING, "disconnected", null)
         }
     }
 
@@ -322,8 +325,9 @@ class DexWebRtcPublisher(
             }
             "sdp-answer" -> {
                 val sdp = json.optString("sdp")
+                val ansOfferSeq = json.optInt("offerSeq", offerSequence.get())
                 if (sdp.isNotBlank()) {
-                    handleRemoteSdpAnswer(sessionId, sdp)
+                    handleRemoteSdpAnswer(sessionId, ansOfferSeq, sdp)
                 }
             }
             "ice-candidate" -> {
@@ -337,14 +341,9 @@ class DexWebRtcPublisher(
         }
     }
 
-    /**
-     * Step 1: When Tesla announces `viewer-ready`, refresh TURN credentials if needed and sync
-     * the exact `iceServers` array to Tesla in `sender-config`.
-     */
     private suspend fun handleViewerReady(viewerPeerId: String, sessionId: String) {
         if (isDisposed.get()) return
 
-        // Refresh dynamic Metered.ca credentials if configured so short-lived TURN tokens are always fresh
         if (settings.meteredApiUrl.isNotBlank()) {
             val refreshed = TurnIceConfigResolver.resolve(settings)
             if (!isDisposed.get() && refreshed.entries.isNotEmpty()) {
@@ -368,17 +367,15 @@ class DexWebRtcPublisher(
 
     private fun sendSignalToViewer(viewerPeerId: String, signal: JSONObject) {
         if (isDisposed.get()) return
-        // Path 1: Send directly via PeerJS DataChannel when open (lowest latency)
         val dc = activeDataChannel
         if (dc != null && viewerPeerId == activeDataViewerId && dc.state() == DataChannel.State.OPEN) {
             try {
                 val bytes = signal.toString().toByteArray(StandardCharsets.UTF_8)
                 dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
             } catch (_: Throwable) {
-                // Fall back to WSS signaling below
+                // Mirror over WSS below
             }
         }
-        // Path 2: Mirror via PeerJS WSS TCP 443 so signaling survives CGNAT even if DataChannel is blocked
         signalingClient?.sendDexLinkSignal(viewerPeerId, signal)
     }
 
@@ -417,10 +414,6 @@ class DexWebRtcPublisher(
         onIceCandidatesChanged(IceCandidateCounts())
     }
 
-    /**
-     * Answers Tesla's PeerJS DataConnection (`peer.connect`) and routes incoming JSON messages
-     * (viewer-ready, viewer-config-ack, sdp-answer, ice-candidate) into the unified handler.
-     */
     private fun answerControlDataOffer(viewerPeerId: String, connectionId: String, remoteSdp: String) {
         closeDataPeerConnection()
 
@@ -528,10 +521,6 @@ class DexWebRtcPublisher(
         )
     }
 
-    /**
-     * Step 2: Android creates the video SDP Offer (H.264 / VP8 prioritized, 2K 60fps VideoTrack,
-     * no audio) and trickles every IceCandidate immediately to Tesla.
-     */
     private fun initiateMediaOffer(viewerPeerId: String, sessionId: String) {
         if (isDisposed.get()) return
         if (!offeredSessionIds.add(sessionId)) return
@@ -543,6 +532,7 @@ class DexWebRtcPublisher(
             activeMediaViewerId = viewerPeerId
             activeMediaSessionId = sessionId
             mediaRemoteDescSet = false
+            lastAnsweredOfferSeq = 0
             pendingIceCandidates.clear()
             seenRemoteCandidateKeys.clear()
         }
@@ -572,6 +562,7 @@ class DexWebRtcPublisher(
 
                 override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                     if (isDisposed.get() || newState == null) return
+                    if (activeMediaSessionId != sessionId) return
                     val stateName = newState.name.lowercase()
                     onIceStateChanged(stateName)
 
@@ -582,30 +573,32 @@ class DexWebRtcPublisher(
                         }
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> {
+                            iceRecoveryJob?.cancel()
+                            iceRecoveryJob = null
                             onStateChanged(PeerSignalingState.CONNECTED, stateName, null)
                             startStatsPolling()
                         }
                         PeerConnection.IceConnectionState.DISCONNECTED -> {
-                            if (activeMediaSessionId == sessionId) {
-                                onStateChanged(PeerSignalingState.NEGOTIATING, stateName, null)
-                            }
+                            onStateChanged(PeerSignalingState.NEGOTIATING, stateName, null)
+                            scheduleIceRestartRecovery(
+                                viewerPeerId = viewerPeerId,
+                                sessionId = sessionId,
+                                immediate = false
+                            )
                         }
                         PeerConnection.IceConnectionState.FAILED -> {
-                            if (activeMediaSessionId == sessionId) {
-                                closeMediaPeerConnection()
-                                val relayTip = if (relayCount.get() == 0) {
-                                    "Sem candidatos relay (TURN). Verifique a API Key Metered ou credenciais TURN."
-                                } else {
-                                    "Ligação ICE falhou (failed). A aguardar reconexão automática do Tesla…"
-                                }
-                                onStateChanged(PeerSignalingState.WAITING_TESLA, "failed", relayTip)
-                            }
+                            onStateChanged(PeerSignalingState.NEGOTIATING, "failed", null)
+                            scheduleIceRestartRecovery(
+                                viewerPeerId = viewerPeerId,
+                                sessionId = sessionId,
+                                immediate = true
+                            )
                         }
                         PeerConnection.IceConnectionState.CLOSED -> {
-                            if (activeMediaSessionId == sessionId) {
-                                closeMediaPeerConnection()
-                                onStateChanged(PeerSignalingState.WAITING_TESLA, stateName, null)
-                            }
+                            iceRecoveryJob?.cancel()
+                            iceRecoveryJob = null
+                            closeMediaPeerConnection()
+                            onStateChanged(PeerSignalingState.WAITING_TESLA, stateName, null)
                         }
                     }
                 }
@@ -624,10 +617,83 @@ class DexWebRtcPublisher(
 
         mediaPeerConnection = mpc
         attachVideoTrack(mpc)
+        createAndSendOffer(mpc, viewerPeerId, sessionId, isIceRestart = false)
+    }
 
+    /**
+     * Automatically triggers `restartIce()` on `DISCONNECTED` or `FAILED`, ensuring the PeerJS
+     * WebSocket is alive on the same PIN. If ICE restart does not recover within 6s, resets the
+     * media PC and keeps the PeerJS session ready for seamless auto-reconnect.
+     */
+    private fun scheduleIceRestartRecovery(
+        viewerPeerId: String,
+        sessionId: String,
+        immediate: Boolean
+    ) {
+        iceRecoveryJob?.cancel()
+        iceRecoveryJob = scope.launch {
+            if (!immediate) {
+                delay(ICE_DISCONNECT_RESTART_DELAY_MS)
+            }
+            if (isDisposed.get() || activeMediaSessionId != sessionId) return@launch
+
+            val pc = mediaPeerConnection ?: return@launch
+            val currentIce = pc.iceConnectionState()
+            if (currentIce == PeerConnection.IceConnectionState.CONNECTED ||
+                currentIce == PeerConnection.IceConnectionState.COMPLETED
+            ) {
+                return@launch
+            }
+
+            // Ensure PeerJS signaling socket is alive on the exact same PIN
+            if (signalingClient?.isConnected() != true) {
+                signalingClient?.forceReconnect()
+                delay(1200L)
+            }
+            if (isDisposed.get() || activeMediaSessionId != sessionId) return@launch
+
+            // Trigger in-place WebRTC restartIce() + ICE-restart Offer
+            try {
+                pc.restartIce()
+            } catch (_: Throwable) {
+                // Fallback handled by IceRestart constraint below
+            }
+            createAndSendOffer(pc, viewerPeerId, sessionId, isIceRestart = true)
+
+            // If still not recovered after ICE_RESTART_TIMEOUT_MS, recreate session cleanly on same PIN
+            delay(ICE_RESTART_TIMEOUT_MS)
+            if (isDisposed.get() || activeMediaSessionId != sessionId) return@launch
+            val stateAfterRestart = mediaPeerConnection?.iceConnectionState()
+            if (stateAfterRestart != PeerConnection.IceConnectionState.CONNECTED &&
+                stateAfterRestart != PeerConnection.IceConnectionState.COMPLETED
+            ) {
+                closeMediaPeerConnection()
+                if (signalingClient?.isConnected() != true) {
+                    signalingClient?.forceReconnect()
+                }
+                val relayTip = if (relayCount.get() == 0) {
+                    "Sem candidatos relay (TURN). A aguardar reconexão automática do Tesla…"
+                } else {
+                    null
+                }
+                onStateChanged(PeerSignalingState.WAITING_TESLA, "reconnecting", relayTip)
+            }
+        }
+    }
+
+    private fun createAndSendOffer(
+        mpc: PeerConnection,
+        viewerPeerId: String,
+        sessionId: String,
+        isIceRestart: Boolean
+    ) {
+        val seq = offerSequence.incrementAndGet()
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+            if (isIceRestart) {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+            }
         }
 
         mpc.createOffer(
@@ -643,16 +709,20 @@ class DexWebRtcPublisher(
                                 val offerSignal = JSONObject()
                                     .put("type", "sdp-offer")
                                     .put("sessionId", sessionId)
+                                    .put("offerSeq", seq)
+                                    .put("iceRestart", isIceRestart)
                                     .put("sdp", tunedOffer.description)
                                 sendSignalToViewer(viewerPeerId, offerSignal)
                             }
 
                             override fun onSetFailure(error: String?) {
-                                onStateChanged(
-                                    PeerSignalingState.WAITING_TESLA,
-                                    "failed",
-                                    "Falha SDP Local Offer: ${error ?: "desconhecido"}"
-                                )
+                                if (!isIceRestart) {
+                                    onStateChanged(
+                                        PeerSignalingState.WAITING_TESLA,
+                                        "failed",
+                                        "Falha SDP Local Offer: ${error ?: "desconhecido"}"
+                                    )
+                                }
                             }
                         },
                         tunedOffer
@@ -660,24 +730,26 @@ class DexWebRtcPublisher(
                 }
 
                 override fun onCreateFailure(error: String?) {
-                    onStateChanged(
-                        PeerSignalingState.WAITING_TESLA,
-                        "failed",
-                        "Falha ao criar Offer: ${error ?: "desconhecido"}"
-                    )
+                    if (!isIceRestart) {
+                        onStateChanged(
+                            PeerSignalingState.WAITING_TESLA,
+                            "failed",
+                            "Falha ao criar Offer: ${error ?: "desconhecido"}"
+                        )
+                    }
                 }
             },
             constraints
         )
     }
 
-    /**
-     * Step 3: Sets Tesla's SDP Answer and ONLY AFTER `onSetSuccess` flushes queued `pendingIceCandidates`.
-     */
-    private fun handleRemoteSdpAnswer(sessionId: String, sdp: String) {
+    private fun handleRemoteSdpAnswer(sessionId: String, offerSeq: Int, sdp: String) {
         if (isDisposed.get()) return
         if (sessionId != activeMediaSessionId) return
-        if (!answeredSessionIds.add(sessionId)) return
+        synchronized(mediaIceLock) {
+            if (offerSeq <= lastAnsweredOfferSeq) return
+            lastAnsweredOfferSeq = offerSeq
+        }
         val pc = mediaPeerConnection ?: return
 
         val answerDesc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
@@ -705,10 +777,6 @@ class DexWebRtcPublisher(
         )
     }
 
-    /**
-     * Strictly queues incoming Trickle ICE candidates while `remoteDescription == null`
-     * (i.e. `!mediaRemoteDescSet`) and adds them immediately only once `setRemoteDescription` succeeded.
-     */
     private fun handleRemoteMediaIceCandidate(
         sessionId: String,
         candidateStr: String,
@@ -865,10 +933,13 @@ class DexWebRtcPublisher(
     }
 
     private fun closeMediaPeerConnection() {
+        iceRecoveryJob?.cancel()
+        iceRecoveryJob = null
         statsJob?.cancel()
         statsJob = null
         synchronized(mediaIceLock) {
             mediaRemoteDescSet = false
+            lastAnsweredOfferSeq = 0
             pendingIceCandidates.clear()
             seenRemoteCandidateKeys.clear()
             activeMediaViewerId = null

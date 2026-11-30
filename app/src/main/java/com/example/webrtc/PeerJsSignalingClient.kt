@@ -20,12 +20,9 @@ import org.json.JSONObject
 import org.webrtc.IceCandidate
 
 /**
- * Native PeerJS 1.5.x WebSocket signaling client connecting directly to 0.peerjs.com:443 (WSS).
- * Supports:
- * 1) Standard PeerJS DataConnection ("data") signaling so `peer.connect(...)` opens cleanly
- * 2) Direct DeXLink JSON signaling ("dexlink-signal") over PeerJS WSS TCP 443 so `viewer-ready`,
- *    dynamic TURN `sender-config`, SDP offer/answer, and Trickle ICE candidates work reliably even
- *    under strict cellular Hotspot CGNAT before TURN credentials reach the Tesla browser.
+ * Native PeerJS 1.5.x WebSocket signaling client running inside ScreenCaptureService (ForegroundService).
+ * Maintains a 10-second WebSocket ping + PeerJS JSON HEARTBEAT keep-alive and auto-reconnects
+ * seamlessly on the exact same peerId/PIN whenever the mobile network oscillates.
  */
 class PeerJsSignalingClient(
     private val peerId: String,
@@ -35,6 +32,9 @@ class PeerJsSignalingClient(
     companion object {
         const val DEXLINK_SIGNAL_TYPE = "dexlink-signal"
         const val DEXLINK_SIGNAL_CONN_ID = "dexlink-sig"
+        private const val HEARTBEAT_INTERVAL_MS = 10_000L
+        private const val RECONNECT_BASE_DELAY_MS = 1_500L
+        private const val RECONNECT_MAX_DELAY_MS = 3_000L
     }
 
     interface Listener {
@@ -57,10 +57,10 @@ class PeerJsSignalingClient(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .pingInterval(10, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -74,8 +74,20 @@ class PeerJsSignalingClient(
     private var reconnectAttempt = 0
     private val token: String = UUID.randomUUID().toString().replace("-", "").take(16)
 
+    fun isConnected(): Boolean = isActiveClient.get() && isSocketOpen.get()
+
     fun connect() {
         isActiveClient.set(true)
+        openSocket()
+    }
+
+    /**
+     * Re-establishes the PeerJS WebSocket immediately on the exact same peerId/PIN
+     * without requiring the user to restart the service or change the PIN.
+     */
+    fun forceReconnect() {
+        if (!isActiveClient.get()) return
+        reconnectAttempt = 0
         openSocket()
     }
 
@@ -139,10 +151,6 @@ class PeerJsSignalingClient(
         sendJson(msg)
     }
 
-    /**
-     * Sends a DeXLink JSON control/WebRTC signal (sender-config, sdp-offer, ice-candidate)
-     * through the PeerJS WSS server (TCP 443).
-     */
     fun sendDexLinkSignal(
         dstViewerId: String,
         signal: JSONObject
@@ -175,8 +183,8 @@ class PeerJsSignalingClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
-                    if (!isActiveClient.get()) {
-                        ws.close(1000, "Stopped")
+                    if (!isActiveClient.get() || webSocket !== ws) {
+                        ws.close(1000, "Superseded")
                         return
                     }
                     isSocketOpen.set(true)
@@ -185,15 +193,18 @@ class PeerJsSignalingClient(
                 }
 
                 override fun onMessage(ws: WebSocket, text: String) {
+                    if (webSocket !== ws) return
                     handlePeerJsMessage(text)
                 }
 
                 override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                    if (webSocket !== ws) return
                     isSocketOpen.set(false)
                     ws.close(1000, null)
                 }
 
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    if (webSocket !== ws) return
                     isSocketOpen.set(false)
                     if (isActiveClient.get()) {
                         listener.onSignalingDisconnected(reason.ifBlank { null })
@@ -202,6 +213,7 @@ class PeerJsSignalingClient(
                 }
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    if (webSocket !== ws) return
                     isSocketOpen.set(false)
                     if (isActiveClient.get()) {
                         listener.onSignalingDisconnected(t.localizedMessage)
@@ -223,12 +235,14 @@ class PeerJsSignalingClient(
                 "OPEN" -> listener.onRegistered(peerId)
                 "ID-TAKEN" -> {
                     listener.onSignalingDisconnected("ID $peerId em uso, a reconectar…")
+                    isSocketOpen.set(false)
                     webSocket?.close(1000, "Retry ID")
                     scheduleReconnect(2000L)
                 }
                 "ERROR" -> {
                     val errMsg = payload?.optString("msg") ?: "Erro PeerJS"
                     listener.onSignalingDisconnected(errMsg)
+                    scheduleReconnect(2500L)
                 }
                 "OFFER" -> {
                     if (src.isBlank() || payload == null) return
@@ -291,8 +305,10 @@ class PeerJsSignalingClient(
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && isActiveClient.get() && isSocketOpen.get()) {
-                delay(20_000L)
-                sendJson(JSONObject().put("type", "HEARTBEAT"))
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (isActiveClient.get() && isSocketOpen.get()) {
+                    sendJson(JSONObject().put("type", "HEARTBEAT"))
+                }
             }
         }
     }
@@ -301,7 +317,8 @@ class PeerJsSignalingClient(
         if (!isActiveClient.get()) return
         heartbeatJob?.cancel()
         reconnectJob?.cancel()
-        val delayMs = overrideDelayMs ?: (1000L * (1 shl reconnectAttempt.coerceAtMost(3))).coerceAtMost(5000L)
+        val delayMs = overrideDelayMs ?: (RECONNECT_BASE_DELAY_MS + reconnectAttempt * 500L)
+            .coerceAtMost(RECONNECT_MAX_DELAY_MS)
         reconnectAttempt += 1
         reconnectJob = scope.launch {
             delay(delayMs)
@@ -312,8 +329,16 @@ class PeerJsSignalingClient(
     }
 
     private fun sendJson(json: JSONObject) {
-        if (isSocketOpen.get()) {
-            webSocket?.send(json.toString())
+        if (!isSocketOpen.get()) {
+            if (isActiveClient.get() && reconnectJob?.isActive != true) {
+                scheduleReconnect(1000L)
+            }
+            return
+        }
+        val sent = webSocket?.send(json.toString()) ?: false
+        if (!sent && isActiveClient.get()) {
+            isSocketOpen.set(false)
+            scheduleReconnect(1000L)
         }
     }
 }
